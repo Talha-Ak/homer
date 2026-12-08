@@ -47,11 +47,49 @@ per-connection DuckDB SET statements:
   startup too.
 - A bad value (e.g. `"memory_limit": "8 angstrom"`) only logs a WARN
   and leaves DuckDB on its default. The writer / node still come up.
-- The same knobs are honoured on both sides:
+- The same knobs are honoured on every in-memory DuckDB:
   - writer connection — opened in `src/storage/ducklake/ducklake.go`,
     reads `storage.ducklake.tuning`.
+  - **tiering** connection — a **separate** DuckDB opened by
+    `TieredStorageManager` (`src/storage/ducklake/tiered_storage.go`).
+    It does not share the writer handle. Same `storage.ducklake.tuning`
+    values. Without `temp_directory`, DuckDB stages parquet as `cwd/.tmp`
+    and the official image (non-root, previously `WORKDIR /`) fails with
+    `Failed to create directory ".tmp": Permission denied`
+    ([#1020](https://github.com/sipcapture/homer/issues/1020)).
   - node connection — opened in `src/node/node.go`,
     reads `node.ducklake.tuning`.
+
+## External file cache
+
+`tuning.external_file_cache` (on both `storage.ducklake` and
+`node.ducklake`) maps to DuckDB's instance-global
+`enable_external_file_cache`, an in-memory cache of parquet byte ranges.
+
+- Not set (default), writer / compaction / tiering: the cache is **off**,
+  including when `data_path` is `s3://` or `az://`. Those instances read
+  each small parquet once and then delete it. With the cache left on, it
+  fills toward `memory_limit` and process RSS keeps growing
+  ([#1074](https://github.com/sipcapture/homer/pull/1074)).
+- Not set (default), node: the cache is **off** when every volume path is
+  local, and left at DuckDB's default (on) when any path is `s3://` or
+  `az://`. Repeated searches of a remote tier do hit the cache.
+- `true` / `false`: force the setting on that instance.
+- Env: `HOMER_STORAGE_DUCKLAKE_TUNING_EXTERNAL_FILE_CACHE`,
+  `HOMER_NODE_DUCKLAKE_TUNING_EXTERNAL_FILE_CACHE`.
+
+DuckLake opens its data files with `validate_external_file_cache=false`,
+so a bad byte range in the cache is served until the process restarts.
+Searches then fail on files that are valid on disk with
+`No magic bytes found at end of file`
+([#1061](https://github.com/sipcapture/homer/issues/1061)) or
+`TProtocolException: Invalid data`
+([#1076](https://github.com/sipcapture/homer/issues/1076)). Local files
+are already held by the OS page cache, and the DuckDB cache takes its
+memory from `memory_limit`, which flush, compaction and search share.
+The startup log shows the decision, for example
+`DuckDB tuning: external file cache set ... enable_external_file_cache=false reason="write path"`
+or `reason="local data_path"` on the node.
 
 ## Recommended values per role
 

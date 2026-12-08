@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,7 +26,9 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sipcapture/homer-core/src/coordinator/services"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
+	"github.com/sipcapture/homer-core/src/isup"
 	"github.com/sipcapture/homer-core/src/pcapwriter"
+	"github.com/sipcapture/homer-core/src/shark"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 	"github.com/sipcapture/homer-core/src/utils/metrics"
 )
@@ -40,23 +43,81 @@ func stripB2BSuffix(sid string) string {
 	return b2bSuffixRe.ReplaceAllString(sid, "")
 }
 
-// sqlFormMatchClause builds a dashboard/form string filter: exact equality by
-// default; SQL LIKE only when rawValue contains '%' (user-supplied wildcards).
-func sqlFormMatchClause(columnExpr, rawValue string) string {
-	esc := sqlvalidator.SafeString(rawValue)
-	if strings.Contains(rawValue, "%") {
+// maxFormMatchValues caps semicolon-separated search tokens (Homer 7 OR/IN).
+const maxFormMatchValues = 64
+
+// splitFormMatchValues splits a dashboard/form value on ';' (Homer 7).
+// Empty tokens are dropped. Tokens beyond maxFormMatchValues are ignored.
+func splitFormMatchValues(rawValue string) []string {
+	if !strings.Contains(rawValue, ";") {
+		v := strings.TrimSpace(rawValue)
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	}
+	parts := strings.Split(rawValue, ";")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+		if len(out) >= maxFormMatchValues {
+			break
+		}
+	}
+	return out
+}
+
+func sqlFormMatchOne(columnExpr, value string) string {
+	esc := sqlvalidator.SafeString(value)
+	if strings.Contains(value, "%") {
 		return fmt.Sprintf("%s LIKE '%s'", columnExpr, esc)
 	}
 	return fmt.Sprintf("%s = '%s'", columnExpr, esc)
 }
 
+func sqlFormMatchJoin(columnExpr string, values []string) string {
+	if len(values) == 0 {
+		return "TRUE"
+	}
+	if len(values) == 1 {
+		return sqlFormMatchOne(columnExpr, values[0])
+	}
+	allExact := true
+	for _, v := range values {
+		if strings.Contains(v, "%") {
+			allExact = false
+			break
+		}
+	}
+	if allExact {
+		quoted := make([]string, len(values))
+		for i, v := range values {
+			quoted[i] = "'" + sqlvalidator.SafeString(v) + "'"
+		}
+		return fmt.Sprintf("%s IN (%s)", columnExpr, strings.Join(quoted, ", "))
+	}
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = sqlFormMatchOne(columnExpr, v)
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
+}
+
+// sqlFormMatchClause builds a dashboard/form string filter: exact equality by
+// default; SQL LIKE only when a token contains '%' (user-supplied wildcards).
+// Semicolon-separated tokens are OR-ed (IN when every token is exact), matching
+// Homer 7 "110;112" multi-number search (#1008).
+func sqlFormMatchClause(columnExpr, rawValue string) string {
+	return sqlFormMatchJoin(columnExpr, splitFormMatchValues(rawValue))
+}
+
 // sqlFormMatchClauseOr applies sqlFormMatchClause across two columns (OR).
 func sqlFormMatchClauseOr(leftExpr, rightExpr, rawValue string) string {
-	esc := sqlvalidator.SafeString(rawValue)
-	if strings.Contains(rawValue, "%") {
-		return fmt.Sprintf("(%s LIKE '%s' OR %s LIKE '%s')", leftExpr, esc, rightExpr, esc)
-	}
-	return fmt.Sprintf("(%s = '%s' OR %s = '%s')", leftExpr, esc, rightExpr, esc)
+	return sqlFormMatchClauseAny([]string{leftExpr, rightExpr}, rawValue)
 }
 
 // sipCallIDMatchClause builds a Call-ID / session_id filter for a SIP profile.
@@ -77,16 +138,18 @@ func sipCIDMatchClause(txType, rawValue string) string {
 	return sqlFormMatchClause("cid", rawValue)
 }
 
-// sqlFormMatchClauseAny ORs the same value across multiple column expressions.
+// sqlFormMatchClauseAny ORs the same value(s) across multiple column expressions.
 func sqlFormMatchClauseAny(columnExprs []string, rawValue string) string {
-	esc := sqlvalidator.SafeString(rawValue)
-	op := "="
-	if strings.Contains(rawValue, "%") {
-		op = "LIKE"
+	values := splitFormMatchValues(rawValue)
+	if len(columnExprs) == 0 || len(values) == 0 {
+		return "TRUE"
+	}
+	if len(columnExprs) == 1 {
+		return sqlFormMatchJoin(columnExprs[0], values)
 	}
 	parts := make([]string, len(columnExprs))
 	for i, col := range columnExprs {
-		parts[i] = fmt.Sprintf("%s %s '%s'", col, op, esc)
+		parts[i] = sqlFormMatchJoin(col, values)
 	}
 	return "(" + strings.Join(parts, " OR ") + ")"
 }
@@ -194,7 +257,10 @@ type MessageResponseV4 struct {
 
 type MessageDecodedResponseV4 struct {
 	Data struct {
-		Data []map[string]interface{} `json:"data"`
+		Data       []map[string]interface{} `json:"data"`
+		ISUP       *isup.Result             `json:"isup,omitempty"`
+		Shark      json.RawMessage          `json:"shark,omitempty"`
+		SharkError string                   `json:"shark_error,omitempty"`
 	} `json:"data"`
 	Meta Meta `json:"meta"`
 }
@@ -234,9 +300,9 @@ type SearchObjectV4 struct {
 		DstPort       int      `json:"dst_port"`
 		CaptureID     int      `json:"capture_id"`
 		Node          string   `json:"node"`
-		Nodes         []string `json:"nodes,omitempty"`       // multi-select node aliases
-		NodeID        string   `json:"node_id,omitempty"`     // alias for node
-		NodeIDs       []string `json:"node_ids,omitempty"`    // alias for nodes
+		Nodes         []string `json:"nodes,omitempty"`          // multi-select node aliases
+		NodeID        string   `json:"node_id,omitempty"`       // alias for node
+		NodeIDs       []string `json:"node_ids,omitempty"`       // alias for nodes
 		NodeName      string   `json:"node_name,omitempty"`   // HEP 0x0013 in data_extra.node_name
 		Aor           string   `json:"aor,omitempty"`         // SIP registration column
 		Contact       string   `json:"contact,omitempty"`     // SIP registration column
@@ -446,6 +512,9 @@ type TransactionSessionRequestV4 struct {
 	EventType  string   `json:"event_type"`
 	// Whitelist lists IPs to exclude from PCAP/text export (legacy Homer 7 name; not an allow-list).
 	Whitelist []string `json:"whitelist,omitempty"`
+	// Correlate makes PCAP/text export include the legs the call flow correlates with the
+	// requested session ids (B2BUA / X-CID), instead of only the requested ids.
+	Correlate bool `json:"correlate,omitempty"`
 	Timestamp struct {
 		From int64 `json:"from,omitempty"`
 		To   int64 `json:"to,omitempty"`
@@ -1222,6 +1291,47 @@ func (h *SearchHandler) queryTransactionMessages(ctx context.Context, req *Trans
 	return expandedRows, nil
 }
 
+// expandCorrelatedSessionIDs returns ids plus the session ids the correlation script finds for them,
+// the same expansion queryTransactionMessages does for the call flow. It is fail-open: when
+// correlation is unavailable, skipped (event_type "all") or errors, ids is returned unchanged.
+func (h *SearchHandler) expandCorrelatedSessionIDs(ctx context.Context, req *TransactionSessionRequestV4, ids []string) []string {
+	protoType := req.ProtoType
+	if protoType == 0 {
+		protoType = 1
+	}
+	eventType := req.EventType
+	if eventType == "" {
+		eventType = "call"
+	}
+	if h.correlation == nil || isAllEventType(eventType) || !h.correlation.Has(protoType, eventType) {
+		return ids
+	}
+
+	table := getTableName(h.flightService.LakeName(), protoType, eventType)
+	baseRows, err := h.executeTransactionMessagesSQL(ctx, table, ids, req.Timestamp.From, req.Timestamp.To)
+	if err != nil {
+		logger.Warn("transaction correlation: base query failed, using requested sessions only",
+			"err", err.Error(), "proto", protoType, "event", eventType)
+		return ids
+	}
+	sortTransactionMessageRowsByTimestampAsc(baseRows)
+
+	corrRes := h.correlation.Correlate(ctx, CorrelationInput{
+		HepID:      protoType,
+		Profile:    eventType,
+		ProtoType:  protoType,
+		EventType:  eventType,
+		BaseRows:   baseRows,
+		SessionIDs: ids,
+		TimeFrom:   req.Timestamp.From,
+		TimeTo:     req.Timestamp.To,
+	})
+	if corrRes == nil || len(corrRes.ExtraSessionIDs) == 0 {
+		return ids
+	}
+	return mergeSessionIDs(ids, corrRes.ExtraSessionIDs)
+}
+
 // transactionMessagesSelectSQL builds the SELECT used by POST /transactions/messages.
 // Package tests assert OTLP trace/log tables filter on trace_id and apply a row cap.
 func transactionMessagesSelectSQL(table string, sessionIDs []string, from, to int64) string {
@@ -1451,8 +1561,42 @@ func (h *SearchHandler) V4MessageDecoded(c echo.Context) error {
 	h.enrichRowsWithIPAliases(c.Request().Context(), decoded)
 	resp := MessageDecodedResponseV4{}
 	resp.Data.Data = decoded
+	if len(decoded) > 0 {
+		if payload := isup.MessageBytes(rowString(decoded[0]["payload"]), decoded[0]["isup_body"]); payload != "" {
+			resp.Data.ISUP = isup.DecodeSIP(payload)
+		}
+		if raw, err := h.decodeWithShark(c.Request().Context(), protoType, eventType, decoded[0]); err != nil {
+			resp.Data.SharkError = err.Error()
+		} else if len(raw) > 0 {
+			resp.Data.Shark = raw
+		}
+	}
 	resp.Meta = buildMeta(c, "")
 	return c.JSON(http.StatusOK, resp)
+}
+
+// decodeWithShark pipes one stored message through tshark when decoder_shark
+// is active for this proto/event. A nil result means the decoder is off.
+func (h *SearchHandler) decodeWithShark(ctx context.Context, protoType int, eventType string, row map[string]interface{}) (json.RawMessage, error) {
+	if !shark.Enabled(h.decoderShark, protoType, eventType) {
+		return nil, nil
+	}
+	pcap, err := pcapwriter.SIPSearchRowsToPCAP([]map[string]interface{}{row})
+	if err != nil {
+		return nil, err
+	}
+	return shark.DecodePCAP(ctx, h.decoderShark, pcap)
+}
+
+func rowString(v interface{}) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	default:
+		return ""
+	}
 }
 
 func (h *SearchHandler) V4TransactionQos(c echo.Context) error {
@@ -1464,6 +1608,8 @@ func (h *SearchHandler) V4TransactionQos(c echo.Context) error {
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
 	}
+	// Expand to the legs the correlation script links, same as /transactions/messages.
+	ids = h.expandCorrelatedSessionIDs(c.Request().Context(), &req, ids)
 	sidCondition := buildSessionIDMatchOrChain(ids)
 
 	tsCondition := ""
@@ -1529,6 +1675,8 @@ func (h *SearchHandler) V4TransactionCallInfo(c echo.Context) error {
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
 	}
+	// Expand to the legs the correlation script links, same as /transactions/messages.
+	ids = h.expandCorrelatedSessionIDs(c.Request().Context(), &req, ids)
 
 	protoType := req.ProtoType
 	if protoType == 0 {
@@ -1616,6 +1764,8 @@ func (h *SearchHandler) V4TransactionEvents(c echo.Context) error {
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
 	}
+	// Expand to the legs the correlation script links, same as /transactions/messages.
+	ids = h.expandCorrelatedSessionIDs(c.Request().Context(), &req, ids)
 
 	table := getTableName(h.flightService.LakeName(), 100, "default")
 	where := buildSessionIDMatchOrChain(ids)
@@ -1886,8 +2036,7 @@ func buildExportExcludeIPClause(whitelist []string) string {
 		if ip == "" {
 			continue
 		}
-		safe := sqlvalidator.SafeString(ip)
-		b.WriteString(fmt.Sprintf(" AND src_ip != '%s' AND dst_ip != '%s'", safe, safe))
+		b.WriteString(" AND " + sqlvalidator.IPNotEqualsClause("src_ip", ip) + " AND " + sqlvalidator.IPNotEqualsClause("dst_ip", ip))
 	}
 	return b.String()
 }
@@ -1926,7 +2075,22 @@ func (h *SearchHandler) hasTransactionMessages(ctx context.Context, req *Transac
 
 // fetchTransactionRowsWithRequest loads SIP rows for export (authenticated or share replay).
 func (h *SearchHandler) fetchTransactionRowsWithRequest(c echo.Context, req *TransactionSessionRequestV4, ext string) ([]map[string]interface{}, string, error) {
-	sqlStr, ids, err := h.buildTransactionExportSQL(req)
+	_, ids, err := h.buildTransactionExportSQL(req)
+	if err != nil {
+		return nil, "", writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
+	}
+	// ids (the requested sessions) name the file; the query may run on a wider correlated set.
+	queryReq := req
+	if req.Correlate {
+		expanded := h.expandCorrelatedSessionIDs(c.Request().Context(), req, ids)
+		if len(expanded) > len(ids) {
+			cp := *req
+			cp.SessionID = ""
+			cp.SessionIDs = expanded
+			queryReq = &cp
+		}
+	}
+	sqlStr, _, err := h.buildTransactionExportSQL(queryReq)
 	if err != nil {
 		return nil, "", writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
 	}
@@ -2233,11 +2397,14 @@ func (h *SearchHandler) runMCPAsStructured(c echo.Context, req *MCPQueryRequest)
 		} else if len(methods) > 1 {
 			searchReq.Filter.Methods = methods
 		}
-		searchReq.Filter.SrcIP = extractByRegex(req.QueryText, `(?:src|source)\s+ip[:=]?\s*([0-9.]+)`)
-		searchReq.Filter.DstIP = extractByRegex(req.QueryText, `(?:dst|destination)\s+ip[:=]?\s*([0-9.]+)`)
+		searchReq.Filter.SrcIP = extractIPAfter(req.QueryText, `(?:src|source)`)
+		searchReq.Filter.DstIP = extractIPAfter(req.QueryText, `(?:dst|destination)`)
 		searchReq.Filter.CallID = extractCallID(req.QueryText)
+		searchReq.Filter.CID = extractCID(req.QueryText)
 		searchReq.Filter.FromUser = extractFromUser(req.QueryText)
 		searchReq.Filter.ToUser = extractToUser(req.QueryText)
+		searchReq.Filter.ResponseCode = extractResponseCodes(req.QueryText)
+		searchReq.Filter.UserAgent = extractUserAgent(req.QueryText)
 		searchReq.Timestamp.From = fallbackFrom
 		searchReq.Timestamp.To = fallbackTo
 	}
@@ -2278,11 +2445,14 @@ func (h *SearchHandler) runMCPAsSQL(c echo.Context, req *MCPQueryRequest) error 
 	} else if len(methods) > 1 {
 		sqlReq.Filter.Methods = methods
 	}
-	sqlReq.Filter.SrcIP = extractByRegex(req.QueryText, `(?:src|source)\s+ip[:=]?\s*([0-9.]+)`)
-	sqlReq.Filter.DstIP = extractByRegex(req.QueryText, `(?:dst|destination)\s+ip[:=]?\s*([0-9.]+)`)
+	sqlReq.Filter.SrcIP = extractIPAfter(req.QueryText, `(?:src|source)`)
+	sqlReq.Filter.DstIP = extractIPAfter(req.QueryText, `(?:dst|destination)`)
 	sqlReq.Filter.CallID = extractByRegex(req.QueryText, `(?:call[_\s-]?id|session[_\s-]?id)[:=]?\s*([^\s,]+)`)
+	sqlReq.Filter.CID = extractCID(req.QueryText)
 	sqlReq.Filter.FromUser = extractByRegex(req.QueryText, `(?:from[_\s-]?user|caller)[:=]?\s*([^\s,]+)`)
 	sqlReq.Filter.ToUser = extractByRegex(req.QueryText, `(?:to[_\s-]?user|callee)[:=]?\s*([^\s,]+)`)
+	sqlReq.Filter.ResponseCode = extractResponseCodes(req.QueryText)
+	sqlReq.Filter.UserAgent = extractUserAgent(req.QueryText)
 	sqlReq.Param.Limit = sanitizeLimit(req.Limit, 100, 50000)
 	sqlReq.Param.OrderBy = "timestamp DESC"
 	if req.Timestamp.From > 0 || req.Timestamp.To > 0 {
@@ -2557,19 +2727,101 @@ func extractByRegex(text, pattern string) string {
 	return strings.TrimSpace(strings.Trim(m[1], `"'`))
 }
 
-// extractCallID recognises: call_id, call-id, callid, session_id, cid, CID
+// extractIPAfter extracts the address after "<keyword> ip" (keyword is a
+// regexp alternation such as `(?:src|source)`). An IPv6 address is taken when
+// it parses; otherwise the IPv4 pattern applies as before.
+func extractIPAfter(text, keyword string) string {
+	// Try a blank separator first so the ':' of "ip ::1" is not taken as one.
+	for _, sep := range []string{`\s+`, `\s*[:=]\s*`} {
+		re := regexp.MustCompile(`(?i)` + keyword + `\s+ip` + sep + `((?:[0-9a-f]{0,4}:){2,7}[0-9a-f.]*)`)
+		if m := re.FindStringSubmatch(text); m != nil {
+			if addr, err := netip.ParseAddr(m[1]); err == nil && addr.Is6() {
+				return m[1]
+			}
+		}
+	}
+	return extractByRegex(text, keyword+`\s+ip[:=]?\s*([0-9.]+)`)
+}
+
+// extractCallID recognises: call_id, call-id, callid, session_id
 // followed by optional =/:space and an optionally-quoted value.
+// cid is a genuinely distinct field (see extractCID below), not a call_id
+// alias - it must not be matched here.
 func extractCallID(text string) string {
-	re := regexp.MustCompile(`(?i)(?:call[_\s-]?id|session[_\s-]?id|\bcid\b)[\s:=]*["']?([^\s,"']+)["']?`)
+	re := regexp.MustCompile(`(?i)(?:call[_\s-]?id|session[_\s-]?id)[\s:=]*["']?([^\s,"']+)["']?`)
 	m := re.FindStringSubmatch(text)
 	if len(m) >= 2 {
 		return strings.TrimSpace(m[1])
 	}
-	// Also match: `with CID "value"` or `with CID value`
-	re2 := regexp.MustCompile(`(?i)\bcid\b[\s:=]*["']?([^\s,"']+)["']?`)
-	m2 := re2.FindStringSubmatch(text)
-	if len(m2) >= 2 {
-		return strings.TrimSpace(m2[1])
+	return ""
+}
+
+// extractCID recognises the cid field, which the backend treats as a
+// genuinely distinct column from call_id/session_id (see issue #884) -
+// aliasing them would silently search the wrong column on deployments
+// where they differ.
+func extractCID(text string) string {
+	re := regexp.MustCompile(`(?i)\bcid\b[\s:=]*["']?([^\s,"']+)["']?`)
+	m := re.FindStringSubmatch(text)
+	if len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// responseCodeKeywordFirst: TRIGGER WORD comes first, then the code(s).
+// Trigger words: reject/rejected, response(s), response code(s), resp
+// code(s), status (code(s)), sip code(s), error code(s) — optionally
+// followed by ":" or "=", then one or more standalone 3-digit codes
+// separated by ",", "or", "and", or ";".
+var responseCodeKeywordFirst = regexp.MustCompile(
+	`(?i)(?:reject(?:ed)?(?:\s+with)?|responses?(?:\s+codes?)?|resp\s*codes?|status(?:\s+codes?)?|sip\s*codes?|error\s+codes?)` +
+		`[:=]?\s*(\b\d{3}\b(?:\s*(?:,|or|and|;)\s*\b\d{3}\b)*)`,
+)
+
+// responseCodeNumberFirst: the CODE(S) come first, then a trigger word.
+// Trigger words: response(s), busy, reject/rejected, error(s).
+var responseCodeNumberFirst = regexp.MustCompile(
+	`(?i)\b(\d{3}\b(?:\s*(?:,|or|and|;)\s*\b\d{3}\b)*)\s*(?:responses?|busy|reject(?:ed)?|errors?)\b`,
+)
+
+// threeDigitRun re-extracts every standalone 3-digit code from a raw
+// responseCodeKeywordFirst/responseCodeNumberFirst match.
+var threeDigitRun = regexp.MustCompile(`\b\d{3}\b`)
+
+// extractResponseCodes tries the keyword-first pattern, falls back to the
+// number-first pattern, then re-extracts every standalone 3-digit run from
+// whichever raw match it got and joins them with commas (matching
+// SearchObjectV4.Filter.ResponseCode's comma-separated convention). The
+// \b...\b boundary on every digit run prevents matching a partial substring
+// of a longer number, e.g. "response 5060" must not extract "506".
+func extractResponseCodes(text string) string {
+	m := responseCodeKeywordFirst.FindStringSubmatch(text)
+	if m == nil {
+		m = responseCodeNumberFirst.FindStringSubmatch(text)
+	}
+	if m == nil {
+		return ""
+	}
+	codes := threeDigitRun.FindAllString(m[1], -1)
+	return strings.Join(codes, ",")
+}
+
+// userAgentKeyword recognises an explicit trigger word ("user agent",
+// "device", "client", "ua", "involving"), optionally followed by a
+// connective ("is", "contains", ":", "="), then a QUOTED value. Quotes are
+// required — "client"/"device"/"involving" are common enough words that an
+// unquoted bare-word match would false-positive too often. The connective
+// is optional and un-anchored so "where user agent is 'X'" matches just as
+// well as "user agent 'X'" or "user agent: 'X'".
+var userAgentKeyword = regexp.MustCompile(
+	`(?i)(?:user[_\s-]?agent|user\s+agent|\bua\b|\bdevice\b|\bclient\b|\binvolving\b)` +
+		`(?:\s*(?:is|contains|=|:))?\s*["']([^"']+)["']`,
+)
+
+func extractUserAgent(text string) string {
+	if m := userAgentKeyword.FindStringSubmatch(text); m != nil {
+		return strings.TrimSpace(m[1])
 	}
 	return ""
 }
@@ -2610,6 +2862,8 @@ func buildMCPRawSQL(lakeName string, req *SearchObjectV4) string {
 	}
 	if req.Filter.CallID != "" {
 		conditions = append(conditions, sqlFormMatchClauseOr("session_id", "cid", req.Filter.CallID))
+	} else if req.Filter.CID != "" {
+		conditions = append(conditions, sqlFormMatchClause("cid", req.Filter.CID))
 	}
 	if req.Filter.FromUser != "" {
 		conditions = append(conditions, sqlFormMatchClause("caller", req.Filter.FromUser))
@@ -2618,10 +2872,10 @@ func buildMCPRawSQL(lakeName string, req *SearchObjectV4) string {
 		conditions = append(conditions, sqlFormMatchClause("callee", req.Filter.ToUser))
 	}
 	if req.Filter.SrcIP != "" {
-		conditions = append(conditions, fmt.Sprintf("src_ip = '%s'", sqlvalidator.SafeString(req.Filter.SrcIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("src_ip", req.Filter.SrcIP))
 	}
 	if req.Filter.DstIP != "" {
-		conditions = append(conditions, fmt.Sprintf("dst_ip = '%s'", sqlvalidator.SafeString(req.Filter.DstIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("dst_ip", req.Filter.DstIP))
 	}
 	if req.Filter.CaptureID > 0 {
 		capStr := sqlvalidator.SafeString(strconv.Itoa(req.Filter.CaptureID))
@@ -2631,6 +2885,13 @@ func buildMCPRawSQL(lakeName string, req *SearchObjectV4) string {
 	}
 	if req.Filter.Payload != "" {
 		conditions = append(conditions, sqlFormMatchClause("payload", req.Filter.Payload))
+	}
+	if req.Filter.UserAgent != "" {
+		// sqlFormMatchOne only emits LIKE when the value already contains a
+		// literal '%' — otherwise it degenerates into an exact '=' match,
+		// which would miss any header string that isn't identical to the
+		// search term. Wrap explicitly so substring search works.
+		conditions = append(conditions, sqlFormMatchClause("json_extract_string(data_extra, '$.user_agent')", "%"+req.Filter.UserAgent+"%"))
 	}
 
 	sql := "SELECT * FROM " + lakeName + ".main.hep_proto_1_call"
@@ -2918,10 +3179,10 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 		conditions = append(conditions, fmt.Sprintf("cseq_method = '%s'", sqlvalidator.SafeString(strings.TrimSpace(req.Filter.CseqMethod))))
 	}
 	if req.Filter.SrcIP != "" {
-		conditions = append(conditions, fmt.Sprintf("src_ip = '%s'", sqlvalidator.SafeString(req.Filter.SrcIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("src_ip", req.Filter.SrcIP))
 	}
 	if req.Filter.DstIP != "" {
-		conditions = append(conditions, fmt.Sprintf("dst_ip = '%s'", sqlvalidator.SafeString(req.Filter.DstIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("dst_ip", req.Filter.DstIP))
 	}
 	if req.Filter.SrcPort > 0 && protoType != 100 {
 		conditions = append(conditions, fmt.Sprintf("src_port = %d", req.Filter.SrcPort))
@@ -2961,7 +3222,15 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 		if protoType == 1 && txType == "registration" {
 			conditions = append(conditions, sqlFormMatchClause("user_agent", ua))
 		} else {
-			conditions = append(conditions, sqlFormMatchClause("json_extract_string(data_extra, '$.user_agent')", ua))
+			// sqlFormMatchOne only emits LIKE when the value already
+			// contains a literal '%' — otherwise it degenerates into an
+			// exact '=' match, which would miss any header string that
+			// isn't identical to the search term. Wrap explicitly so
+			// substring search works. The registration branch above is a
+			// separate, pre-existing exact-match filter (see
+			// TestBuildSearchSQLV4_UserAgentRegistrationColumn) and is left
+			// as-is.
+			conditions = append(conditions, sqlFormMatchClause("json_extract_string(data_extra, '$.user_agent')", "%"+ua+"%"))
 		}
 	}
 	if ru := strings.TrimSpace(req.Filter.RuriUser); ru != "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,106 +14,161 @@ import (
 	"time"
 
 	"github.com/sipcapture/homer-core/src/config"
+	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"github.com/sipcapture/homer-core/src/storage/ducklake/compactor"
+	"github.com/sipcapture/homer-core/src/storage/ducklake/mover"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
 
-// reBrokenParquet matches DuckDB errors about unreadable parquet files.
-// Two forms are handled:
+// DuckDB errors that name a data file as missing or corrupt. They only select
+// the candidate; resolveBrokenParquet checks the file before anything is
+// removed. The forms, as DuckDB reports them during a merge:
 //
-//	IO Error:    Cannot open file "/path/to/file.parquet": No such file or directory
-//	Input Error: Invalid footer length provided for file '/path/to/file.parquet'
-var reBrokenParquet = regexp.MustCompile(
-	`Cannot open file "([^"]+\.parquet)"|Invalid footer.*for file '([^']+\.parquet)'`)
+//	local missing:  IO Error: Cannot open file "/data/…/x.parquet": No such file or directory
+//	S3 missing:     HTTP Error: HTTP GET error reading 'http://bucket.host/…/x.parquet' in region 'r' (HTTP 404 Not Found)
+//	                (path-style endpoints put the bucket first in the path instead)
+//	corrupt:        Invalid Input Error: Invalid footer length provided for file '/data/…/x.parquet'
+//	                Invalid Input Error: No magic bytes found at end of file 's3://bucket/…/x.parquet'
+//
+// "Cannot open file" counts only with "No such file or directory": Permission
+// denied, Too many open files or an I/O error say nothing about the file. Other
+// HTTP failures on an object (416 on a short object, a Content-Length mismatch)
+// are not matched either.
+var (
+	reMissingParquet = regexp.MustCompile(`Cannot open file "([^"]+\.parquet)": No such file or directory`)
+	reMissingObject  = regexp.MustCompile(`HTTP GET error reading '([^']+\.parquet)' in region '[^']*' \(HTTP 404 Not Found\)`)
+	reCorruptParquet = regexp.MustCompile(`(?:Invalid footer.*for|No magic bytes found at end of) file '([^']+\.parquet)'`)
+)
 
-// catalogPathToAbs converts a DuckLake catalog-relative path to an absolute filesystem path.
-//
-// DuckLake stores file paths in ducklake_data_file.path relative to the per-table
-// root directory: {DataPath}/main/{tableName}/.  Older catalog entries (written by
-// a previous DuckLake version) include the "main/{table}/" prefix themselves.
-func catalogPathToAbs(dataPath, tableName, catalogPath string) string {
-	if filepath.IsAbs(catalogPath) {
-		return catalogPath
-	}
-	if dataPath == "" {
-		return catalogPath
-	}
-	// Paths that already start with "main/" carry their own table subdirectory.
-	if strings.HasPrefix(catalogPath, "main/") {
-		if ducklake.IsRemoteLakeDataPath(dataPath) {
-			return ducklake.JoinLakeDataPath(dataPath, catalogPath)
-		}
-		return filepath.Join(dataPath, catalogPath)
-	}
-	// Current DuckLake format: path is relative to {DataPath}/main/{tableName}/
-	if ducklake.IsRemoteLakeDataPath(dataPath) {
-		return ducklake.JoinLakeDataPath(dataPath, "main", tableName, catalogPath)
-	}
-	return filepath.Join(dataPath, "main", tableName, catalogPath)
+// brokenParquet is a data file named by a merge error.
+type brokenParquet struct {
+	path    string // an absolute local path or an s3:// / az:// URL, as the catalog resolves it
+	missing bool   // the error says the file is gone; otherwise it says the file is not parquet
 }
 
-// parquetMagic is the 4-byte magic number at the start and end of every valid Parquet file.
-var parquetMagic = []byte("PAR1")
-
-// isGhostOrCorrupt returns true if the given parquet file is missing, too small,
-// or does not have valid Parquet magic bytes ("PAR1") at the start and end.
-func isGhostOrCorrupt(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return true
-	}
-	// Minimum valid Parquet: 4 (magic) + 4 (footer len) + 4 (magic) = 12 bytes
-	if info.Size() < 12 {
-		return true
-	}
-
-	// Check leading magic "PAR1"
-	head := make([]byte, 4)
-	if _, err := f.Read(head); err != nil || string(head) != string(parquetMagic) {
-		return true
-	}
-
-	// Check trailing magic "PAR1"
-	tail := make([]byte, 4)
-	if _, err := f.ReadAt(tail, info.Size()-4); err != nil || string(tail) != string(parquetMagic) {
-		return true
-	}
-
-	return false
-}
-
-// extractBrokenParquetPath parses the absolute parquet path from a DuckDB error
-// about a file that is missing or has an invalid format (corrupt footer).
-func extractBrokenParquetPath(err error) string {
+// extractBrokenParquet returns the data file a DuckDB merge error names as
+// missing or corrupt. dataPath is the lake's data path; a missing S3 object is
+// reported by its HTTP URL and is mapped back to an s3:// URL under it.
+func extractBrokenParquet(err error, dataPath string) (brokenParquet, bool) {
 	if err == nil {
-		return ""
+		return brokenParquet{}, false
 	}
-	m := reBrokenParquet.FindStringSubmatch(err.Error())
-	if len(m) < 2 {
-		return ""
+	msg := err.Error()
+	if m := reMissingParquet.FindStringSubmatch(msg); m != nil {
+		return brokenParquet{path: m[1], missing: true}, true
 	}
-	// Group 1 = "Cannot open file" match, Group 2 = "Invalid footer" match.
-	if m[1] != "" {
-		return m[1]
+	if m := reMissingObject.FindStringSubmatch(msg); m != nil {
+		if p, ok := s3ObjectURL(m[1], dataPath); ok {
+			return brokenParquet{path: p, missing: true}, true
+		}
+		return brokenParquet{}, false
 	}
-	if len(m) >= 3 {
-		return m[2]
+	if m := reCorruptParquet.FindStringSubmatch(msg); m != nil {
+		return brokenParquet{path: m[1]}, true
 	}
-	return ""
+	return brokenParquet{}, false
+}
+
+// s3ObjectURL maps the HTTP URL DuckDB requested back to the s3:// URL of the
+// object, using the bucket of dataPath: the bucket is either the first label of
+// the host (virtual-hosted style) or the first path segment (path style). The
+// key must lie under dataPath.
+func s3ObjectURL(httpURL, dataPath string) (string, bool) {
+	if !ducklake.IsS3Path(dataPath) {
+		return "", false
+	}
+	lake, err := url.Parse(dataPath)
+	if err != nil || lake.Host == "" {
+		return "", false
+	}
+	u, err := url.Parse(httpURL)
+	if err != nil {
+		return "", false
+	}
+	prefix := strings.TrimPrefix(lake.Path, "/")
+	var keys []string
+	if strings.HasPrefix(u.Hostname(), lake.Host+".") {
+		keys = append(keys, strings.TrimPrefix(u.Path, "/"))
+	}
+	if after, ok := strings.CutPrefix(u.Path, "/"+lake.Host+"/"); ok {
+		keys = append(keys, after)
+	}
+	for _, key := range keys {
+		if key != "" && strings.HasPrefix(key, prefix) {
+			return lake.Scheme + "://" + lake.Host + "/" + key, true
+		}
+	}
+	return "", false
+}
+
+// resolveBrokenParquet removes the catalog row of a data file a merge error
+// named, and the file, only as far as the file itself confirms the error:
+//
+//   - a local file the error calls missing loses its catalog row only when
+//     os.Stat says it does not exist; the file is gone, so nothing is unlinked;
+//   - a local file the error calls corrupt is probed: missing drops the row,
+//     corrupt drops the row and unlinks the file, anything else keeps both;
+//   - a remote object cannot be checked from here (a local stat or open of a URL
+//     says nothing about it), so the error text drops the catalog row, and the
+//     object is never unlinked.
+//
+// It reports whether the catalog row was removed; otherwise the row, the file
+// and the merge error stay.
+func (c *CompactionService) resolveBrokenParquet(tableName string, b brokenParquet) bool {
+	if ducklake.IsRemoteLakeDataPath(b.path) {
+		logger.Warn("CompactionService: merge error names a missing or corrupt object, removing its catalog entry",
+			"table", tableName, "path", b.path, "missing", b.missing)
+		return c.removeBrokenCatalogEntry(tableName, b.path)
+	}
+	if b.missing {
+		if _, err := os.Stat(b.path); !os.IsNotExist(err) {
+			logger.Warn("CompactionService: merge error says a parquet file is missing but it is present, keeping it",
+				"table", tableName, "path", b.path, "stat_error", err)
+			return false
+		}
+		logger.Warn("CompactionService: merge hit a missing parquet file, removing its catalog entry",
+			"table", tableName, "path", b.path)
+		return c.removeBrokenCatalogEntry(tableName, b.path)
+	}
+	switch missing, corrupt := ducklake.ProbeLocalParquet(b.path); {
+	case missing:
+		logger.Warn("CompactionService: merge hit a missing parquet file, removing its catalog entry",
+			"table", tableName, "path", b.path)
+		return c.removeBrokenCatalogEntry(tableName, b.path)
+	case corrupt:
+		logger.Warn("CompactionService: merge hit a corrupt parquet file, removing it and its catalog entry",
+			"table", tableName, "path", b.path)
+		if !c.removeBrokenCatalogEntry(tableName, b.path) {
+			return false
+		}
+		_ = os.Remove(b.path)
+		return true
+	default:
+		logger.Warn("CompactionService: merge error says a parquet file is corrupt but it reads as parquet or cannot be opened, keeping it",
+			"table", tableName, "path", b.path)
+		return false
+	}
+}
+
+// clearBrokenParquet handles a merge error that names a missing or corrupt data
+// file. When resolveBrokenParquet removes the file's catalog row it returns nil,
+// so the next cycle can merge the table again; otherwise it returns err.
+func (c *CompactionService) clearBrokenParquet(tableName string, err error) error {
+	b, ok := extractBrokenParquet(err, c.dataPath)
+	if !ok || !c.resolveBrokenParquet(tableName, b) {
+		return err
+	}
+	return nil
 }
 
 // CompactionConfig holds compaction settings
 type CompactionConfig struct {
-	Enable           bool `json:"enable"`
-	CheckIntervalSec int  `json:"check_interval_sec"` // How often to run compaction (default: 3600 = 1 hour)
-	RetentionDays    int  `json:"retention_days"`     // Delete data older than N days (0 = disabled)
+	Stateless        bool                 `json:"-"` // Supplied by the top-level stateless configuration.
+	CatalogType      ducklake.CatalogType `json:"-"` // Supplied by storage.ducklake.catalog_type.
+	Enable           bool                 `json:"enable"`
+	CheckIntervalSec int                  `json:"check_interval_sec"` // How often to run compaction (default: 3600 = 1 hour)
+	RetentionDays    int                  `json:"retention_days"`     // Delete data older than N days (0 = disabled)
 	// RetentionDaysByTable overrides RetentionDays per bare table name
 	// (e.g. "hep_proto_1_registration"). Override 0 disables TTL for that table.
 	RetentionDaysByTable map[string]int `json:"retention_days_by_table"`
@@ -191,12 +247,15 @@ type CompactionAzureClient struct {
 
 // CompactionService handles periodic compaction and retention
 type CompactionService struct {
-	db            *sql.DB
-	lakeName      string
-	dataPath      string // root dir for parquet files; catalog paths are relative to this
-	catalogPath   string // DuckLake SQLite catalog file (used by the native engine)
-	config        CompactionConfig
-	tables        []string
+	db          *sql.DB
+	lakeName    string
+	dataPath    string // root dir for parquet files; catalog paths are relative to this
+	catalogPath string // DuckLake SQLite catalog file (used by the native engine)
+	config      CompactionConfig
+	tables      []string
+	// timeColumns maps a discovered table to the column retention deletes
+	// by when it is not `timestamp` (Line Protocol tables use `ts`).
+	timeColumns   map[string]string
 	catalogLocker CatalogLocker // serializes catalog access with writer flush
 	s3Client      *CompactionS3Client
 	azureClient   *CompactionAzureClient
@@ -220,7 +279,35 @@ type CompactionService struct {
 	// wide table can exceed that gap, and native holds CatalogLock only for the
 	// short per-partition swap. A second cycle would then DELETE (retention)
 	// while the first is still rewriting the same parquet (sipcapture/homer#945).
-	cycleRunning atomic.Bool
+	cycleRunning          atomic.Bool
+	scheduleFallbackUntil atomic.Int64 // Local pacing if the shared marker cannot be written.
+	cycleIncomplete       atomic.Bool  // Failed steps must not advance the shared schedule.
+	ghostRecoveryOnce     sync.Once
+	maintenanceLease      atomic.Pointer[maintenancelock.Lease]
+
+	// backupCatalog snapshots the SQLite catalog before a native merge; nil
+	// means defaultCatalogBackup.
+	backupCatalog func(ctx context.Context, catalogPath string) (string, error)
+
+	// dbMu guards db, openDB and closeDB. openDB is set when compaction owns a
+	// dedicated DuckDB instance (UseMaintenanceDB); dbBroken marks it for
+	// reopening after a fatal error.
+	dbMu     sync.RWMutex
+	openDB   maintenanceDBOpener
+	closeDB  func() error
+	dbBroken atomic.Bool
+
+	// mergeFatals counts fatal merge errors per table (guarded by mu);
+	// mergeQuarantined holds tables left out of the DuckDB merge until restart.
+	mergeFatals      map[string]int
+	mergeQuarantined unsupportedTables
+
+	// catalogCorrupt latches when an integrity check finds catalog damage.
+	catalogCorrupt atomic.Bool
+
+	// maintenanceFailures counts consecutive failures per maintenance
+	// operation (guarded by mu).
+	maintenanceFailures map[string]int
 
 	// Stats
 	lastCompactionTime time.Time
@@ -252,11 +339,11 @@ func NewCompactionService(db *sql.DB, lakeName, dataPath, catalogPath string, co
 
 // ensureS3ClientSettings reapplies DuckDB SET s3_* before procedures that list s3://.
 func (c *CompactionService) ensureS3ClientSettings() {
-	if c == nil || c.db == nil || c.s3Client == nil {
+	if c == nil || c.database() == nil || c.s3Client == nil {
 		return
 	}
 	s := c.s3Client
-	if err := ducklake.ApplyDuckDBS3ClientSettings(c.db, s.Region, s.AccessKeyID, s.SecretAccessKey, s.Endpoint, s.UseSSL, s.URLStyle); err != nil {
+	if err := ducklake.ApplyDuckDBS3ClientSettings(c.database(), s.Region, s.AccessKeyID, s.SecretAccessKey, s.Endpoint, s.UseSSL, s.URLStyle); err != nil {
 		logger.Warn("CompactionService: ApplyDuckDBS3ClientSettings failed", "error", err)
 	}
 }
@@ -270,15 +357,34 @@ func (c *CompactionService) ensureS3ClientSettings() {
 // Standalone node recreates both Azure and S3 credential_chain secrets on
 // the same 20-minute ticker (see node.refreshCredentialChainSecrets).
 func (c *CompactionService) ensureAzureClientSettings() {
-	if c == nil || c.db == nil || c.azureClient == nil {
+	if c == nil || c.database() == nil || c.azureClient == nil {
 		return
 	}
 	a := c.azureClient
 	if !ducklake.UsesAzureCredentialChain(a.AccountKey, a.ConnectionString) {
 		return
 	}
-	if err := ducklake.EnsureWriterAzureSecret(c.db, a.AccountName, a.AccountKey, a.ConnectionString, a.Endpoint); err != nil {
+	if err := ducklake.EnsureWriterAzureSecret(c.database(), a.AccountName, a.AccountKey, a.ConnectionString, a.Endpoint); err != nil {
 		logger.Warn("CompactionService: EnsureWriterAzureSecret failed", "error", err)
+	}
+}
+
+func (c *CompactionService) useAzureNativeFileCleanup() bool {
+	if c == nil || c.azureClient == nil || !ducklake.IsAzurePath(c.dataPath) {
+		return false
+	}
+	return ducklake.UsesAzureCredentialChain(c.azureClient.AccountKey, c.azureClient.ConnectionString)
+}
+
+func ducklakeAzureConfig(a *CompactionAzureClient) mover.AzureConfig {
+	if a == nil {
+		return mover.AzureConfig{}
+	}
+	return mover.AzureConfig{
+		AccountName:      a.AccountName,
+		AccountKey:       a.AccountKey,
+		ConnectionString: a.ConnectionString,
+		Endpoint:         a.Endpoint,
 	}
 }
 
@@ -334,10 +440,15 @@ func (c *CompactionService) Start() error {
 	// registered in DuckLake metadata but missing on disk (typical after a
 	// force-kill during a flush). The catalog entries are deleted so that
 	// the normal merge/expire/cleanup cycle can proceed cleanly.
+	c.wg.Add(1)
 	go func() {
-		time.Sleep(5 * time.Second) // Wait for system to stabilize
+		defer c.wg.Done()
+		select { // Wait for system to stabilize
+		case <-c.ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 		logger.Info("CompactionService: Running initial compaction on startup")
-		c.withCatalogLock(c.recoverGhostFiles)
 		c.runCompaction()
 	}()
 
@@ -352,12 +463,13 @@ func (c *CompactionService) Start() error {
 func (c *CompactionService) Stop() {
 	c.cancel()
 	c.wg.Wait()
+	c.closeMaintenanceDB()
 	logger.Info("CompactionService stopped")
 }
 
-// compactionLoop runs periodic compaction every CheckIntervalSec.
-// First scheduled run is after 5 min (or interval if shorter) so compaction runs
-// sooner when there are many files.
+// compactionLoop checks stateless PostgreSQL eligibility at least once a minute.
+// The shared marker enforces CheckIntervalSec between successful cycles. Other
+// modes retain their local interval and initial delay of up to five minutes.
 func (c *CompactionService) compactionLoop() {
 	defer c.wg.Done()
 	defer func() {
@@ -366,14 +478,12 @@ func (c *CompactionService) compactionLoop() {
 		}
 	}()
 
-	interval := time.Duration(c.config.CheckIntervalSec) * time.Second
-	firstDelay := 5 * time.Minute
-	if interval < firstDelay {
-		firstDelay = interval
-	}
+	interval := c.compactionPollInterval()
+	firstDelay := c.compactionFirstDelay()
 
 	logger.Info("CompactionService: Periodic loop started",
 		"interval_sec", c.config.CheckIntervalSec,
+		"eligibility_check_interval", interval.String(),
 		"first_run_in", firstDelay.String())
 
 	// First scheduled run after firstDelay (sooner than full interval)
@@ -396,7 +506,7 @@ func (c *CompactionService) compactionLoop() {
 		case <-c.ctx.Done():
 			return
 		case <-ticker.C:
-			logger.Info("CompactionService: Interval elapsed, running scheduled compaction")
+			logger.Debug("CompactionService: Checking scheduled compaction eligibility")
 			c.runCompaction()
 		}
 	}
@@ -418,12 +528,17 @@ func (c *CompactionService) withCatalogLock(fn func()) {
 // inlined. Shared by the full compaction cycle (step 0) and the flush-only
 // loop used when compaction is disabled.
 func (c *CompactionService) flushInlinedData() {
+	if !c.catalogIntegrityOK() || !c.ensureDB() {
+		c.cycleIncomplete.Store(true)
+		return
+	}
 	c.withCatalogLock(func() {
 		c.ensureS3ClientSettings()
 		c.ensureAzureClientSettings()
 		logger.Info("CompactionService: Flush inlined data", "lake", c.lakeName)
 		flushSQL := fmt.Sprintf("CALL ducklake_flush_inlined_data('%s')", c.lakeName)
 		if _, err := c.execWithRetry(flushSQL); err != nil {
+			c.cycleIncomplete.Store(true)
 			logger.Warn("CompactionService: flush_inlined_data failed", "error", err)
 		}
 	})
@@ -458,7 +573,7 @@ func (c *CompactionService) inlineFlushOnlyLoop() {
 		timer.Stop()
 		return
 	case <-timer.C:
-		c.flushInlinedData()
+		c.runInlineFlushCycle()
 	}
 
 	ticker := time.NewTicker(interval)
@@ -468,7 +583,7 @@ func (c *CompactionService) inlineFlushOnlyLoop() {
 		case <-c.ctx.Done():
 			return
 		case <-ticker.C:
-			c.flushInlinedData()
+			c.runInlineFlushCycle()
 		}
 	}
 }
@@ -491,14 +606,36 @@ func (c *CompactionService) runCompaction() {
 		return
 	}
 	defer c.endCycle()
+	c.cycleIncomplete.Store(false)
+	release, acquired := c.tryMaintenanceLock()
+	if !acquired {
+		return
+	}
+	defer release()
+
+	if !c.compactionDue() {
+		return
+	}
+
+	if !c.catalogIntegrityOK() {
+		logger.Error("CompactionService: compaction stopped after catalog damage was detected; restart homer after repairing the catalog",
+			"lake", c.lakeName, "catalog", ducklake.CatalogDisplayPath(c.catalogPath))
+		return
+	}
+	if !c.ensureDB() {
+		logger.Warn("CompactionService: no usable compaction DuckDB instance, skipping cycle", "lake", c.lakeName)
+		return
+	}
 
 	start := time.Now()
+	c.ghostRecoveryOnce.Do(func() { c.withCatalogLock(c.recoverGhostFiles) })
 	logger.Info("CompactionService: Starting compaction cycle",
 		"engine", c.resolvedEngine())
 
 	// Refresh table list (read-only, no lock needed)
 	if err := c.discoverTables(); err != nil {
 		logger.Error("CompactionService: Failed to discover tables", "error", err)
+		return
 	}
 
 	var totalRowsDeleted int64
@@ -514,6 +651,7 @@ func (c *CompactionService) runCompaction() {
 			c.withCatalogLock(func() {
 				deleted, err := c.runRetention(table, value)
 				if err != nil {
+					c.cycleIncomplete.Store(true)
 					logger.Error("CompactionService: Retention failed", "table", table, "retention_value", value, "retention_unit", c.config.RetentionUnit, "error", err)
 				} else if deleted > 0 {
 					logger.Info("CompactionService: Retention completed", "table", table, "retention_value", value, "retention_unit", c.config.RetentionUnit, "rows_deleted", deleted)
@@ -526,8 +664,16 @@ func (c *CompactionService) runCompaction() {
 	// Run merge per table — lock per table
 	if err := c.runMerge(c.tables); err != nil {
 		logger.Error("CompactionService: Merge failed", "error", err)
+		return
 	}
 
+	if err := c.maintenanceSQL().Check(); err != nil {
+		logger.Warn("CompactionService: maintenance ownership lost; cycle aborted", "error", err)
+		return
+	}
+	if !c.recordCompactionCompletion() {
+		return
+	}
 	c.mu.Lock()
 	c.lastCompactionTime = time.Now()
 	c.totalCompactions++
@@ -541,15 +687,16 @@ func (c *CompactionService) runCompaction() {
 		"rows_deleted", totalRowsDeleted)
 }
 
-// discoverTables finds all HEP tables in the DuckLake catalog
+// discoverTables finds HEP and OTLP tables in the DuckLake catalog, plus
+// tables partitioned by `date` with a `timestamp` or `ts` column (Line
+// Protocol tables, named after their measurement).
 func (c *CompactionService) discoverTables() error {
 	query := `
 		SELECT table_name
 		FROM information_schema.tables
 		WHERE table_catalog = ?
 		  AND table_schema = 'main'
-		  AND table_name LIKE 'hep_proto_%'
-	`
+		  AND ` + ducklake.ManagedLakeTablePredicate
 
 	rows, err := c.queryWithRetry(query, c.lakeName)
 	if err != nil {
@@ -569,8 +716,30 @@ func (c *CompactionService) discoverTables() error {
 		return err
 	}
 
+	seen := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		seen[t] = true
+	}
+	timeColumns := map[string]string{}
+	partitioned, err := ducklake.DatePartitionedTables(c.context(), c.database(), c.lakeName)
+	if err != nil {
+		c.cycleIncomplete.Store(true)
+		logger.Warn("CompactionService: Failed to list date-partitioned tables", "error", err)
+	}
+	for _, p := range partitioned {
+		fqn := fmt.Sprintf("%s.main.%s", c.lakeName, p.Name)
+		if p.TimeColumn != "timestamp" {
+			timeColumns[fqn] = p.TimeColumn
+		}
+		if !seen[fqn] {
+			seen[fqn] = true
+			tables = append(tables, fqn)
+		}
+	}
+
 	c.mu.Lock()
 	c.tables = tables
+	c.timeColumns = timeColumns
 	c.mu.Unlock()
 
 	return nil
@@ -616,8 +785,15 @@ func (c *CompactionService) runRetention(table string, retentionValue int) (int6
 	cutoff := config.RetentionCutoff(time.Now(), retentionValue, c.config.RetentionUnit)
 	cutoffStr := cutoff.UTC().Format("2006-01-02 15:04:05")
 
-	query := fmt.Sprintf(`DELETE FROM %s WHERE timestamp < TIMESTAMP '%s'`,
-		table, cutoffStr)
+	timeCol := "timestamp"
+	c.mu.RLock()
+	if col, ok := c.timeColumns[table]; ok {
+		timeCol = col
+	}
+	c.mu.RUnlock()
+
+	query := fmt.Sprintf(`DELETE FROM %s WHERE %s < TIMESTAMP '%s'`,
+		table, timeCol, cutoffStr)
 
 	result, err := c.execWithRetry(query)
 	if err != nil {
@@ -668,6 +844,20 @@ func (c *CompactionService) runMerge(tables []string) error {
 			"disabled_after_failure", c.nativeDisabled.Load())
 	}
 
+	if err := c.mergeTablesDuckDB(tables); err != nil {
+		return err
+	}
+
+	c.runMaintenanceCalls()
+
+	logger.Info("CompactionService: Maintenance completed", "lake", c.lakeName)
+	return nil
+}
+
+// mergeTablesDuckDB runs ducklake_merge_adjacent_files over each table. It
+// returns an error only when a merge invalidated the compaction DuckDB
+// instance and the cycle must stop.
+func (c *CompactionService) mergeTablesDuckDB(tables []string) error {
 	maxFiles := c.effectiveMaxCompactedFiles()
 	maxSize := c.effectiveMaxFileSizeBytes()
 
@@ -681,10 +871,16 @@ func (c *CompactionService) runMerge(tables []string) error {
 			logger.Warn("CompactionService: Skipping table with invalid name", "table", table)
 			continue
 		}
+		if reason, skip := c.mergeQuarantined.Load(tableName); skip {
+			logger.Debug("CompactionService: table left out of merge", "table", tableName, "reason", reason)
+			continue
+		}
 
+		fatal := false
 		c.withCatalogLock(func() {
 			defer func() {
 				if r := recover(); r != nil {
+					c.cycleIncomplete.Store(true)
 					logger.Error("CompactionService: merge panic", "table", tableName, "panic", r)
 				}
 			}()
@@ -704,17 +900,14 @@ func (c *CompactionService) runMerge(tables []string) error {
 				"max_file_size_bytes", maxSize,
 				"threads", 1)
 			processed, created, err := c.mergeAdjacentFiles(tableName)
-			if err != nil {
-				if brokenPath := extractBrokenParquetPath(err); brokenPath != "" {
-					logger.Warn("CompactionService: merge hit broken/missing parquet, removing catalog entry",
-						"table", tableName, "path", brokenPath)
-					if c.removeBrokenCatalogEntry(tableName, brokenPath) {
-						_ = os.Remove(brokenPath)
-						err = nil
-					}
-				}
+			err = c.clearBrokenParquet(tableName, err)
+			if c.noteDBError(err) {
+				fatal = true
+				c.recordMergeFatal(tableName)
+				return
 			}
 			if err != nil {
+				c.cycleIncomplete.Store(true)
 				logger.Warn("CompactionService: merge_adjacent_files failed", "table", tableName, "error", err)
 				if strings.Contains(err.Error(), "Out of Memory") {
 					c.logMemoryBreakdown()
@@ -731,11 +924,10 @@ func (c *CompactionService) runMerge(tables []string) error {
 				}
 			}
 		})
+		if fatal {
+			return fmt.Errorf("merge of %s invalidated the compaction DuckDB instance; cycle aborted", tableName)
+		}
 	}
-
-	c.runMaintenanceCalls()
-
-	logger.Info("CompactionService: Maintenance completed", "lake", c.lakeName)
 	return nil
 }
 
@@ -745,6 +937,11 @@ func (c *CompactionService) runMerge(tables []string) error {
 // Each CALL takes the catalog lock on its own rather than holding it for the
 // whole sequence, so flush and queries are not blocked for the entire cycle.
 func (c *CompactionService) runMaintenanceCalls() {
+	if !c.verifyCatalogIntegrity() {
+		c.cycleIncomplete.Store(true)
+		return
+	}
+
 	// 1. Expire old snapshots (AFTER merge) — lock for this call only
 	c.withCatalogLock(func() {
 		expireSeconds := c.config.SnapshotExpireIntervalSec
@@ -759,32 +956,52 @@ func (c *CompactionService) runMaintenanceCalls() {
 			c.lakeName,
 			expireSeconds,
 		)
-		if _, err := c.execWithRetry(expireSQL); err != nil {
+		_, err := c.execWithRetry(expireSQL)
+		if !c.recordMaintenanceResult("expire_snapshots", err) && err != nil {
 			logger.Warn("CompactionService: expire_snapshots failed", "error", err)
 		}
 	})
 
-	// 2. Cleanup old files — lock for this call only
-	c.withCatalogLock(func() {
-		c.ensureS3ClientSettings()
-		c.ensureAzureClientSettings()
-		logger.Info("CompactionService: Cleanup old files", "lake", c.lakeName)
-		cleanupSQL := fmt.Sprintf("CALL ducklake_cleanup_old_files('%s', cleanup_all => true)", c.lakeName)
-		if _, err := c.execWithRetry(cleanupSQL); err != nil {
-			c.warnMaintenanceS3Failure("cleanup_old_files", err)
-		}
-	})
+	c.withCatalogLock(c.quarantineScheduledDeletions)
 
-	// 3. Delete orphaned files — lock for this call only
-	c.withCatalogLock(func() {
-		c.ensureS3ClientSettings()
-		c.ensureAzureClientSettings()
-		logger.Info("CompactionService: Delete orphaned files", "lake", c.lakeName)
-		orphanSQL := fmt.Sprintf("CALL ducklake_delete_orphaned_files('%s', cleanup_all => true)", c.lakeName)
-		if _, err := c.execWithRetry(orphanSQL); err != nil {
-			c.warnMaintenanceS3Failure("delete_orphaned_files", err)
-		}
-	})
+	if c.useAzureNativeFileCleanup() {
+		// duckdb-azure rebuilds the managed-identity credential per file
+		// (sipcapture/homer#1023 / duckdb/duckdb-azure#171). Bypass both
+		// DuckLake file-cleanup CALLs and delete through the cached SDK client.
+		c.withCatalogLock(func() {
+			logger.Info("CompactionService: Azure credential_chain file cleanup using native SDK",
+				"lake", c.lakeName,
+				"workaround", "sipcapture/homer#1023")
+			err := ducklake.RunAzureNativeFileCleanup(c.context(), c.database(), c.lakeName, c.dataPath, ducklakeAzureConfig(c.azureClient))
+			if !c.recordMaintenanceResult("azure native file cleanup", err) && err != nil {
+				c.warnMaintenanceS3Failure("azure native file cleanup", err)
+			}
+		})
+	} else {
+		// 2. Cleanup old files — lock for this call only
+		c.withCatalogLock(func() {
+			c.ensureS3ClientSettings()
+			c.ensureAzureClientSettings()
+			logger.Info("CompactionService: Cleanup old files", "lake", c.lakeName)
+			cleanupSQL := fmt.Sprintf("CALL ducklake_cleanup_old_files('%s', cleanup_all => true)", c.lakeName)
+			_, err := c.execWithRetry(cleanupSQL)
+			if !c.recordMaintenanceResult("cleanup_old_files", err) && err != nil {
+				c.warnMaintenanceS3Failure("cleanup_old_files", err)
+			}
+		})
+
+		// 3. Delete orphaned files — lock for this call only
+		c.withCatalogLock(func() {
+			c.ensureS3ClientSettings()
+			c.ensureAzureClientSettings()
+			logger.Info("CompactionService: Delete orphaned files", "lake", c.lakeName)
+			orphanSQL := fmt.Sprintf("CALL ducklake_delete_orphaned_files('%s', cleanup_all => true)", c.lakeName)
+			_, err := c.execWithRetry(orphanSQL)
+			if !c.recordMaintenanceResult("delete_orphaned_files", err) && err != nil {
+				c.warnMaintenanceS3Failure("delete_orphaned_files", err)
+			}
+		})
+	}
 
 	// 4. Remove empty directories (no catalog lock needed — filesystem only)
 	if c.dataPath != "" && !ducklake.IsRemoteLakeDataPath(c.dataPath) {
@@ -810,6 +1027,11 @@ func (c *CompactionService) runMaintenanceCalls() {
 // ducklake_add_data_files there is no way to hand a pre-written parquet file to
 // DuckLake, and we stay on the DuckDB merge.
 func (c *CompactionService) useNativeEngine() bool {
+	// Native compaction's safety backup is SQLite-specific. PostgreSQL uses
+	// DuckLake's own merge engine and PostgreSQL-managed catalog backups.
+	if c.config.CatalogType == ducklake.CatalogPostgres {
+		return false
+	}
 	if c.config.Engine != EngineNativeGo {
 		// empty/default and "duckdb" → DuckLake merge.
 		return false
@@ -820,11 +1042,11 @@ func (c *CompactionService) useNativeEngine() bool {
 	if ducklake.IsRemoteLakeDataPath(c.dataPath) {
 		return false
 	}
-	ctx := c.ctx
+	ctx := c.context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ok, reason := compactor.SwapSupported(ctx, c.db); !ok {
+	if ok, reason := compactor.SwapSupported(ctx, c.database()); !ok {
 		logger.Warn("CompactionService: native engine selected but this DuckLake build cannot "+
 			"register pre-merged files; falling back to the DuckDB merge",
 			"lake", c.lakeName, "reason", reason)
@@ -841,6 +1063,58 @@ func (c *CompactionService) useNativeEngine() bool {
 		return false
 	}
 	return true
+}
+
+// catalogBackupTimeout bounds the out-of-process catalog backup.
+const catalogBackupTimeout = 2 * time.Minute
+
+// defaultCatalogBackup snapshots the live catalog from a child process. The
+// catalog is attached by DuckDB in this process, and opening it here with the
+// pure-Go SQLite driver corrupts it (sipcapture/homer#1048).
+func defaultCatalogBackup(ctx context.Context, catalogPath string) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve homer executable: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, catalogBackupTimeout)
+	defer cancel()
+	return ducklake.BackupCatalogOutOfProcess(ctx, exe, catalogPath, ducklake.DefaultCatalogBackupKeep, nil)
+}
+
+// backupBeforeNativeMerge takes the catalog copy that makes a bad native cycle
+// recoverable. It reports false when a catalog is configured but the copy
+// failed; the native merge must not run without it.
+func (c *CompactionService) backupBeforeNativeMerge() bool {
+	path := strings.TrimSpace(c.catalogPath)
+	if path == "" {
+		return true
+	}
+	backup := c.backupCatalog
+	if backup == nil {
+		backup = defaultCatalogBackup
+	}
+	// No catalog lock: VACUUM INTO reads one consistent snapshot, and holding
+	// the lock would stall flush for as long as the child process runs.
+	dest, err := backup(c.context(), path)
+	if err != nil {
+		logger.Warn("CompactionService: catalog backup before native merge failed",
+			"lake", c.lakeName, "error", err)
+		return false
+	}
+	logger.Info("CompactionService: catalog backed up before native merge", "path", dest)
+	return true
+}
+
+// context returns the service context, or Background for services built
+// without NewCompactionService (tests).
+func (c *CompactionService) context() context.Context {
+	if lease := c.maintenanceLease.Load(); lease != nil {
+		return lease.Context()
+	}
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
 }
 
 // runNativeMerge compacts every table with the native compactor, then runs the
@@ -860,18 +1134,12 @@ func (c *CompactionService) runNativeMerge(tables []string) error {
 		return nil
 	}
 
-	// Cheap insurance before metadata-rewriting maintenance: the catalog is
-	// metadata only, so a copy costs little and makes a bad cycle recoverable.
-	if path := strings.TrimSpace(c.catalogPath); path != "" {
-		c.withCatalogLock(func() {
-			dest, err := ducklake.BackupCatalog(path, ducklake.DefaultCatalogBackupKeep)
-			if err != nil {
-				logger.Warn("CompactionService: catalog backup before native merge failed",
-					"lake", c.lakeName, "error", err)
-				return
-			}
-			logger.Info("CompactionService: catalog backed up before native merge", "path", dest)
-		})
+	if !c.backupBeforeNativeMerge() {
+		c.cycleIncomplete.Store(true)
+		logger.Warn("CompactionService: skipping native merge this cycle because the catalog backup failed",
+			"lake", c.lakeName)
+		c.runMaintenanceCalls()
+		return nil
 	}
 
 	// Lock/Unlock are passed into the compactor so it holds the CatalogLock only
@@ -883,6 +1151,7 @@ func (c *CompactionService) runNativeMerge(tables []string) error {
 		unlockFn = c.catalogLocker.CatalogUnlock
 	}
 
+	var duckdbTables []string
 	for _, table := range tables {
 		tableName := tableNameFromFQN(table)
 		if tableName == "" {
@@ -895,8 +1164,8 @@ func (c *CompactionService) runNativeMerge(tables []string) error {
 			continue
 		}
 		logger.Info("CompactionService: native merge starting", "table", tableName)
-		res, err := compactor.CompactTable(c.ctx, compactor.Options{
-			DB:                  c.db,
+		res, err := compactor.CompactTable(c.context(), compactor.Options{
+			DB:                  c.database(),
 			LakeName:            c.lakeName,
 			DataPath:            c.dataPath,
 			TargetFileSizeBytes: c.config.TargetFileSizeBytes,
@@ -905,11 +1174,23 @@ func (c *CompactionService) runNativeMerge(tables []string) error {
 			Lock:                lockFn,
 			Unlock:              unlockFn,
 		}, tableName)
+		if c.noteDBError(err) {
+			return fmt.Errorf("native merge of %s invalidated the compaction DuckDB instance; cycle aborted", tableName)
+		}
 		if err != nil {
+			c.cycleIncomplete.Store(true)
 			logger.Warn("CompactionService: native merge failed", "table", tableName, "error", err)
 			continue
 		}
 		if res.Skipped {
+			if res.NoIdentityPartition {
+				// Not cached: Line Protocol tables gain a date partition on
+				// their next write and then go through the native merge.
+				logger.Info("CompactionService: table has no identity partition, using the duckdb merge",
+					"table", tableName)
+				duckdbTables = append(duckdbTables, table)
+				continue
+			}
 			if res.Unsupported {
 				// Caused by the table's schema, so every later cycle would repeat
 				// the same merge just to discard it. Remember and stop trying.
@@ -934,10 +1215,15 @@ func (c *CompactionService) runNativeMerge(tables []string) error {
 			"partitions_row_group_too_big", res.PartitionsSkippedLarge)
 	}
 
+	if err := c.mergeTablesDuckDB(duckdbTables); err != nil {
+		return err
+	}
+
 	// A native cycle must never leave the catalog in the state that produced
 	// "multiple snapshots returned from database". If it did, stop using the
 	// native engine until the process restarts and an operator has looked.
 	if err := c.checkCatalogInvariants(); err != nil {
+		c.cycleIncomplete.Store(true)
 		c.nativeDisabled.Store(true)
 		logger.Error("CompactionService: catalog invariants violated after native merge; "+
 			"native engine disabled until restart, falling back to the DuckDB merge",
@@ -993,7 +1279,7 @@ func (u *unsupportedTables) Load(table string) (string, bool) {
 // checkCatalogInvariants verifies the catalog is still queryable after a native
 // cycle.
 func (c *CompactionService) checkCatalogInvariants() error {
-	return verifySnapshotInvariants(c.db, fmt.Sprintf("__ducklake_metadata_%s", c.lakeName))
+	return verifySnapshotInvariants(c.database(), fmt.Sprintf("__ducklake_metadata_%s", c.lakeName))
 }
 
 // verifySnapshotInvariants checks the two properties whose violation makes
@@ -1082,6 +1368,9 @@ func (c *CompactionService) GetStats() map[string]interface{} {
 		"last_compaction_time":    c.lastCompactionTime,
 		"total_compactions":       c.totalCompactions,
 		"total_rows_deleted":      c.totalRowsDeleted,
+
+		"maintenance_consecutive_failures": c.maintenanceFailureStats(),
+		"catalog_damage_detected":          c.catalogCorrupt.Load(),
 	}
 }
 
@@ -1128,10 +1417,10 @@ func (c *CompactionService) buildMergeSQL(tableName string) string {
 // connection with threads=1. Query (not Exec) is required to read the
 // files_processed/files_created result set; Exec always reports 0.
 func (c *CompactionService) mergeAdjacentFiles(tableName string) (filesProcessed, filesCreated int64, err error) {
-	if c.db == nil {
+	if c.database() == nil {
 		return 0, 0, fmt.Errorf("no database")
 	}
-	ctx := c.ctx
+	ctx := c.context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1162,7 +1451,10 @@ func (c *CompactionService) mergeAdjacentFiles(tableName string) (filesProcessed
 }
 
 func (c *CompactionService) mergeAdjacentFilesOnce(ctx context.Context, mergeSQL string) (filesProcessed, filesCreated int64, err error) {
-	conn, err := c.db.Conn(ctx)
+	if err := c.maintenanceSQL().Check(); err != nil {
+		return 0, 0, err
+	}
+	conn, err := c.database().Conn(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1206,7 +1498,7 @@ func (c *CompactionService) mergeAdjacentFilesOnce(ctx context.Context, mergeSQL
 // proves temp_directory is set and used; all-zero means spilling is off,
 // i.e. the instance runs without a temp_directory).
 func (c *CompactionService) logMemoryBreakdown() {
-	rows, err := c.db.Query(`
+	rows, err := c.maintenanceSQL().Query(`
 		SELECT tag,
 		       memory_usage_bytes,
 		       temporary_storage_bytes
@@ -1243,11 +1535,12 @@ func (c *CompactionService) execWithRetry(query string, args ...any) (sql.Result
 
 	for attempt := 1; attempt <= attempts; attempt++ {
 		var result sql.Result
-		result, lastErr = c.db.Exec(query, args...)
+		result, lastErr = c.maintenanceSQL().Exec(query, args...)
 		if lastErr == nil {
 			return result, nil
 		}
 		if !isDatabaseLocked(lastErr) {
+			c.noteDBError(lastErr)
 			return nil, lastErr
 		}
 		if attempt < attempts {
@@ -1269,11 +1562,12 @@ func (c *CompactionService) queryWithRetry(query string, args ...any) (*sql.Rows
 
 	for attempt := 1; attempt <= attempts; attempt++ {
 		var rows *sql.Rows
-		rows, lastErr = c.db.Query(query, args...)
+		rows, lastErr = c.maintenanceSQL().Query(query, args...)
 		if lastErr == nil {
 			return rows, nil
 		}
 		if !isDatabaseLocked(lastErr) {
+			c.noteDBError(lastErr)
 			return nil, lastErr
 		}
 		if attempt < attempts {
@@ -1342,55 +1636,43 @@ func (c *CompactionService) recoverGhostFiles() {
 		return
 	}
 
-	metadataSchema := fmt.Sprintf("__ducklake_metadata_%s", c.lakeName)
-
-	// Scan ALL active catalog entries (end_snapshot IS NULL).
-	// We do not limit by snapshot window because ghosts may come from any
-	// past interrupted transaction — not just the most recent one.
-	query := fmt.Sprintf(`
-		SELECT t.table_name, f.path
-		FROM %s.ducklake_data_file f
-		JOIN %s.ducklake_table t ON t.table_id = f.table_id
-		WHERE f.end_snapshot IS NULL
-	`, metadataSchema, metadataSchema)
-
-	rows, err := c.queryWithRetry(query)
+	scan, err := ducklake.ScanGhostFiles(c.queryWithRetry, c.lakeName, c.dataPath)
 	if err != nil {
 		logger.Warn("CompactionService: catalog ghost-file scan failed", "error", err)
 		return
 	}
-	defer rows.Close()
-
-	type entry struct{ table, path string }
-	var ghosts []entry
-	for rows.Next() {
-		var table, catalogPath string
-		if err := rows.Scan(&table, &catalogPath); err != nil {
-			continue
-		}
-		absPath := catalogPathToAbs(c.dataPath, table, catalogPath)
-		if isGhostOrCorrupt(absPath) {
-			ghosts = append(ghosts, entry{table, absPath})
-		}
-	}
-
+	ghosts := scan.Ghosts
 	if len(ghosts) == 0 {
+		return
+	}
+	// A removed entry makes its file an orphan, and the cycle's
+	// ducklake_delete_orphaned_files then deletes it from disk.
+	if scan.Refused {
+		logger.Error("CompactionService: ghost recovery refused, no catalog entry removed; "+
+			"check that the files exist under data_path",
+			"reason", scan.RefuseReason, "data_path", c.dataPath)
 		return
 	}
 
 	logger.Warn("CompactionService: found ghost/corrupt catalog entries",
-		"count", len(ghosts))
+		"count", len(ghosts), "files_checked", scan.FilesChecked)
 
 	start := time.Now()
 	removed, failed := 0, 0
 	const logEvery = 100
 
 	for i, g := range ghosts {
-		if c.removeBrokenCatalogEntry(g.table, g.path) {
-			_ = os.Remove(g.path)
-			removed++
-		} else {
+		if err := ducklake.DeleteDataFileEntry(c.execWithRetry, c.lakeName, g.DataFileID); err != nil {
+			logger.Warn("CompactionService: failed to remove broken catalog entry",
+				"table", g.Schema+"."+g.Table, "path", g.Path, "error", err)
 			failed++
+		} else {
+			logger.Info("CompactionService: removed broken catalog entry",
+				"table", g.Schema+"."+g.Table, "path", g.Path)
+			if g.Exists {
+				_ = os.Remove(g.Path)
+			}
+			removed++
 		}
 		if (i+1)%logEvery == 0 {
 			logger.Info("CompactionService: ghost recovery progress",

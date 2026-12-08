@@ -26,6 +26,41 @@ func writeTmpConfig(t *testing.T, body string) string {
 	return path
 }
 
+func TestLoad_MCPLLMDefaultModel(t *testing.T) {
+	path := writeTmpConfig(t, `{ "mcp": { "llm": { "enable": true } } }`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != DefaultMCPLLMModel {
+		t.Fatalf("omitted model: got %q, want %q", cfg.MCP.LLM.Model, DefaultMCPLLMModel)
+	}
+	if cfg.MCP.LLM.Temperature != 0.1 {
+		t.Fatalf("temperature: got %v", cfg.MCP.LLM.Temperature)
+	}
+	if cfg.MCP.LLM.MaxTokens != 400 {
+		t.Fatalf("max_tokens: got %d", cfg.MCP.LLM.MaxTokens)
+	}
+
+	path = writeTmpConfig(t, `{ "mcp": { "llm": { "model": "" } } }`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load empty model failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != DefaultMCPLLMModel {
+		t.Fatalf("empty model: got %q, want %q", cfg.MCP.LLM.Model, DefaultMCPLLMModel)
+	}
+
+	path = writeTmpConfig(t, `{ "mcp": { "llm": { "model": "llama3.1" } } }`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load override failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != "llama3.1" {
+		t.Fatalf("explicit model: got %q", cfg.MCP.LLM.Model)
+	}
+}
+
 // TestLoad_LokiPartialEnableKeepsTagDefaults pins the regression that
 // motivated the v5.0.62-equivalent fix here: an operator turning Loki on
 // with `{"loki": {"enable": true}}` must still get the URL/Bulk/Timer/
@@ -394,14 +429,16 @@ func TestLoad_DuckDBTuningPropagates(t *testing.T) {
       "tuning": {
         "memory_limit": "4GB",
         "threads": 4,
-        "temp_directory": "/var/lib/homer/spill"
+        "temp_directory": "/var/lib/homer/spill",
+        "external_file_cache": true
       }
     }
   },
   "node": {
     "ducklake": {
       "tuning": {
-        "memory_limit": "2GB"
+        "memory_limit": "2GB",
+        "external_file_cache": false
       }
     }
   }
@@ -422,10 +459,16 @@ func TestLoad_DuckDBTuningPropagates(t *testing.T) {
 	if stw.TempDirectory != "/var/lib/homer/spill" {
 		t.Errorf("storage.ducklake.tuning.temp_directory: want /var/lib/homer/spill, got %q", stw.TempDirectory)
 	}
+	if stw.ExternalFileCache == nil || !*stw.ExternalFileCache {
+		t.Errorf("storage.ducklake.tuning.external_file_cache: want true, got %v", stw.ExternalFileCache)
+	}
 
 	node := cfg.Node.DuckLake.Tuning
 	if node.MemoryLimit != "2GB" {
 		t.Errorf("node.ducklake.tuning.memory_limit: want 2GB, got %q", node.MemoryLimit)
+	}
+	if node.ExternalFileCache == nil || *node.ExternalFileCache {
+		t.Errorf("node.ducklake.tuning.external_file_cache: want false, got %v", node.ExternalFileCache)
 	}
 }
 
@@ -658,7 +701,7 @@ func TestLoad_DuckDBTuningEmptySectionStaysZero(t *testing.T) {
 	}
 
 	tn := cfg.Storage.DuckLake.Tuning
-	if tn.MemoryLimit != "" || tn.Threads != 0 || tn.TempDirectory != "" {
+	if tn.MemoryLimit != "" || tn.Threads != 0 || tn.TempDirectory != "" || tn.ExternalFileCache != nil {
 		t.Errorf("expected zero-valued tuning, got %+v", tn)
 	}
 }
@@ -861,6 +904,38 @@ func TestLoad_CoordinatorAuthFallbackTypeOK(t *testing.T) {
 	}
 	if cfg.Coordinator.Auth.FallbackAuthType != "ldap" {
 		t.Fatalf("FallbackAuthType: got %q", cfg.Coordinator.Auth.FallbackAuthType)
+	}
+}
+
+func TestLoad_PasswordLoginPositionsDefault(t *testing.T) {
+	path := writeTmpConfig(t, `{
+  "coordinator": { "enable": true, "ldap": { "enable": true, "host": "ldap.example" } }
+}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Coordinator.Auth.InternalPosition != 0 || cfg.Coordinator.LDAP.Position != 1 {
+		t.Fatalf("positions: internal=%d ldap=%d, want 0 and 1",
+			cfg.Coordinator.Auth.InternalPosition, cfg.Coordinator.LDAP.Position)
+	}
+}
+
+func TestLoad_PasswordLoginPositionsLDAPFirst(t *testing.T) {
+	path := writeTmpConfig(t, `{
+  "coordinator": {
+    "enable": true,
+    "auth": { "type": "internal", "internal_position": 2 },
+    "ldap": { "enable": true, "host": "ldap.example", "position": 1 }
+  }
+}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Coordinator.Auth.InternalPosition != 2 || cfg.Coordinator.LDAP.Position != 1 {
+		t.Fatalf("positions: internal=%d ldap=%d, want 2 and 1",
+			cfg.Coordinator.Auth.InternalPosition, cfg.Coordinator.LDAP.Position)
 	}
 }
 

@@ -60,7 +60,24 @@ func isRetriableCatalogError(err error) bool {
 // execWithRetry runs db.Exec with exponential backoff on retriable catalog errors.
 // The lock callback, when non-nil, is held only around Exec (not during backoff).
 func execWithRetry(
-	db *sql.DB,
+	db interface {
+		Exec(string, ...any) (sql.Result, error)
+	},
+	maxAttempts int,
+	baseBackoff time.Duration,
+	locker CatalogLocker,
+	query string,
+	args ...any,
+) (sql.Result, error) {
+	return execWithRetryOp("TieredStorageManager", db, maxAttempts, baseBackoff, locker, query, args...)
+}
+
+// execWithRetryOp is execWithRetry with a caller label for the retry log line.
+func execWithRetryOp(
+	op string,
+	db interface {
+		Exec(string, ...any) (sql.Result, error)
+	},
 	maxAttempts int,
 	baseBackoff time.Duration,
 	locker CatalogLocker,
@@ -90,7 +107,7 @@ func execWithRetry(
 			return nil, lastErr
 		}
 		if attempt < maxAttempts {
-			logger.Warn("TieredStorageManager: retriable catalog error, retrying",
+			logger.Warn(op+": retriable catalog error, retrying",
 				"attempt", attempt,
 				"max_attempts", maxAttempts,
 				"backoff", backoff,

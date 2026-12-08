@@ -32,6 +32,7 @@ import (
 	"github.com/VictoriaMetrics/fastcache"
 	xxhash "github.com/cespare/xxhash/v2"
 	"github.com/sipcapture/homer-core/src/homerconfig"
+	"github.com/sipcapture/homer-core/src/isup"
 	"github.com/sipcapture/homer-core/src/sipparser"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
@@ -142,6 +143,10 @@ type HEP struct {
 
 	// CustomLokiLabels is set by Lua SetLokiLabel (allowlisted keys only, max 5 per message).
 	CustomLokiLabels map[string]string `json:"-"`
+
+	// ISUPBody is the raw application/isup body taken out of Payload.
+	// Nil for ordinary SIP. Stored in the isup_body BLOB column.
+	ISUPBody []byte
 
 	// decoder reference for config access
 	decoder *Decoder
@@ -376,6 +381,12 @@ func (h *HEP) normPayload() {
 		dedupCache.Set(kh[:], tb[:])
 	}
 
+	// SIP-I carries a binary ISUP body. toUTF8 strips NULs and invalid UTF-8,
+	// which would corrupt that body. Lift it into ISUPBody first; payload
+	// keeps the SIP headers for the VARCHAR column.
+	if h.ProtoType == 1 {
+		h.Payload, h.ISUPBody = isup.DetachISUPBody(h.Payload)
+	}
 	h.Payload = toUTF8(h.Payload, "")
 }
 

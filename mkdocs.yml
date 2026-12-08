@@ -72,6 +72,7 @@ nav:
   - Getting started:
       - Config wizard: WIZARD.md
       - Environment variables: ENVIRONMENT_VARIABLES.md
+      - Stateless deployment & scaling: STATELESS_DEPLOYMENT.md
       - Search CLI: SEARCH.md
       - Catalog backup: CATALOG.md
       - Dashboard URL search: SEARCH_URL.md
@@ -97,6 +98,7 @@ nav:
       - FlightSQL (Grafana): FLIGHTSQL.md
       - Grafana integration: GRAFANA_INTEGRATION.md
       - Lua correlation: LUA_CORRELATION.md
+      - tshark decode: DECODER_SHARK.md
   - Authentication:
       - Security hardening: SECURITY.md
       - LDAP & OAuth: AUTH_LDAP_AND_OAUTH.md

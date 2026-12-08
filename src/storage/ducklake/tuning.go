@@ -24,7 +24,10 @@ import (
 // connector init in MultiTableWriter.connect). Values are embedded as
 // single-quote-escaped literals so the statements are self-contained.
 //
-// If accessKeyID is empty, returns nil (nothing to apply).
+// If accessKeyID is empty, returns nil (nothing to apply). Static keys also
+// clear s3_session_token: httpfs otherwise forwards AWS_SESSION_TOKEN from the
+// process environment and Ceph-compatible stores reject the request with
+// HTTP 400 (sipcapture/homer#1086).
 //
 // When endpoint is non-empty, the scheme is stripped (DuckDB expects host:port)
 // and s3_url_style defaults to path — required for most S3-compatible stores
@@ -47,6 +50,13 @@ func S3ClientSettingsSQL(region, accessKeyID, secretAccessKey, endpoint string, 
 		fmt.Sprintf("SET s3_region = '%s';", quote(reg)),
 		fmt.Sprintf("SET s3_access_key_id = '%s';", quote(accessKeyID)),
 		fmt.Sprintf("SET s3_secret_access_key = '%s';", quote(secretAccessKey)),
+		// httpfs copies AWS_SESSION_TOKEN into the session even when this
+		// connection uses static keys. S3-compatible stores (Ceph RGW, Vultr)
+		// answer the extra X-Amz-Security-Token with HTTP 400. Homer has no
+		// session-token field; credential_chain (empty access key) does not
+		// reach this function and keeps the ambient token.
+		// See duckdb/duckdb-httpfs#254 and sipcapture/homer#1086.
+		"SET s3_session_token = '';",
 	}
 	if epRaw != "" {
 		ep := strings.TrimPrefix(strings.TrimPrefix(epRaw, "http://"), "https://")
@@ -104,9 +114,12 @@ func ApplyDuckDBS3ClientSettings(db *sql.DB, region, accessKeyID, secretAccessKe
 // attachVolume / node volume behaviour on MinIO, RustFS, and R2.
 const writerLakeS3Secret = "homer_writer_s3"
 
-// EnsureWriterS3Secret creates a session-scoped DuckDB TYPE S3 secret so DuckLake
-// internals hit the same endpoint as ApplyDuckDBS3ClientSettings. Call after
-// ApplyDuckDBS3ClientSettings and before ATTACH ducklake. No-op if accessKeyID is empty.
+// EnsureWriterS3Secret creates a temporary DuckDB TYPE S3 secret so DuckLake
+// internals hit the same endpoint as ApplyDuckDBS3ClientSettings. The secret
+// is stored for the life of this DuckDB instance and is visible to every
+// pooled connection; SET s3_* is not, which is why newLakeDuckDB replays it.
+// Call after ApplyDuckDBS3ClientSettings and before ATTACH ducklake.
+// No-op if accessKeyID is empty.
 func EnsureWriterS3Secret(db *sql.DB, region, accessKeyID, secretAccessKey, endpoint string, useSSL bool, urlStyle string) error {
 	if db == nil || strings.TrimSpace(accessKeyID) == "" {
 		return nil
@@ -290,6 +303,10 @@ func ApplyDuckDBTuning(db *sql.DB, threads int, memoryLimit, tempDirectory, who 
 		}
 	}
 	if s := strings.TrimSpace(tempDirectory); s != "" {
+		if err := os.MkdirAll(s, 0o755); err != nil {
+			logger.Warn("DuckDB tuning: cannot create temp_directory",
+				"where", who, "path", s, "error", err)
+		}
 		safe := strings.ReplaceAll(s, "'", "''")
 		if _, err := db.Exec(fmt.Sprintf("SET temp_directory = '%s'", safe)); err != nil {
 			logger.Warn(fmt.Sprintf("DuckDB tuning (%s): SET temp_directory = %q failed: %v", who, s, err))
@@ -297,6 +314,38 @@ func ApplyDuckDBTuning(db *sql.DB, threads int, memoryLimit, tempDirectory, who 
 			logger.Info("DuckDB tuning: temp_directory set", "where", who, "temp_directory", s)
 		}
 	}
+}
+
+// ApplyHomerDuckDBDefaults fills empty tuning knobs with Homer's writer/node
+// defaults (auto threads, 2GB memory, catalog-dir spill) and applies them.
+// Use this on every in-memory DuckDB that can INSERT or spill — including the
+// separate TieredStorageManager instance, which does not share the writer DB
+// (sipcapture/homer#1020: DuckDB then creates cwd/.tmp, which is "/" in the
+// official image and not writable by uid 1000).
+func ApplyHomerDuckDBDefaults(db *sql.DB, threads int, memoryLimit, tempDirectory, catalogPath, who string, catalogType CatalogType) {
+	if threads == 0 {
+		threads = AutoThreads()
+		logger.Info("DuckDB: auto-limiting threads (operator did not set tuning.threads)",
+			"where", who, "threads", threads, "host_cpus", runtime.NumCPU())
+	}
+	if strings.TrimSpace(memoryLimit) == "" {
+		memoryLimit = "2GB"
+		logger.Info("DuckDB: auto-limiting memory (operator did not set tuning.memory_limit)",
+			"where", who, "memory_limit", memoryLimit)
+	}
+	tempDir := strings.TrimSpace(tempDirectory)
+	if tempDir == "" {
+		tempDir = DefaultSpillDirectory(catalogPath, catalogType)
+		if tempDir != "" {
+			logger.Info("DuckDB: defaulting spill directory (operator did not set tuning.temp_directory)",
+				"where", who, "temp_directory", tempDir)
+		} else if catalogType == CatalogPostgres {
+			logger.Warn("DuckDB: PostgreSQL catalog has no local spill directory; disk spilling is disabled and queries exceeding memory_limit may fail with Out of Memory; set tuning.temp_directory to a local disk path",
+				"where", who)
+		}
+	}
+	ApplyDuckDBTuning(db, threads, memoryLimit, tempDir, who)
+	ApplyDuckDBMemorySafety(db, who)
 }
 
 // DefaultSpillDirectory returns the spill path to use when the operator did
@@ -312,7 +361,10 @@ func ApplyDuckDBTuning(db *sql.DB, threads int, memoryLimit, tempDirectory, who 
 //
 // The directory is created eagerly; on failure an empty string is returned
 // and the caller should leave temp_directory untouched.
-func DefaultSpillDirectory(catalogPath string) string {
+func DefaultSpillDirectory(catalogPath string, catalogType CatalogType) string {
+	if catalogType == CatalogPostgres {
+		return ""
+	}
 	dir := strings.TrimSpace(filepath.Dir(strings.TrimSpace(catalogPath)))
 	if dir == "" || dir == "." {
 		return ""
@@ -345,6 +397,76 @@ func ApplyDuckDBMemorySafety(db *sql.DB, who string) {
 	} else {
 		logger.Info("DuckDB tuning: preserve_insertion_order disabled", "where", who)
 	}
+}
+
+// ApplyExternalFileCachePolicy sets the instance-global
+// enable_external_file_cache for a DuckDB whose lakes live under dataPaths.
+// An explicit enabled value wins. Otherwise the cache is turned off when every
+// path is local and left at DuckDB's default when any is remote or none is
+// known. The node uses this: repeated searches of a remote tier do hit the
+// cache.
+//
+// DuckLake opens its data files with validate_external_file_cache=false, so a
+// bad byte range in the cache is served until the process restarts
+// (sipcapture/homer#1061, #1076). For local files the OS page cache already
+// holds the bytes, and the DuckDB cache only takes memory_limit away from
+// flush, compaction and search.
+func ApplyExternalFileCachePolicy(db *sql.DB, enabled *bool, dataPaths []string, who string) {
+	if db == nil {
+		return
+	}
+	on, reason := false, "explicit"
+	switch {
+	case enabled != nil:
+		on = *enabled
+	case allLocalLakePaths(dataPaths):
+		reason = "local data_path"
+	default:
+		return
+	}
+	setExternalFileCache(db, on, reason, who)
+}
+
+// ApplyWritePathExternalFileCache turns the cache off unless the operator set
+// tuning.external_file_cache. Writer, compaction and tiering read each small
+// parquet once and then delete it. With the cache left on, that churn fills
+// toward memory_limit and process RSS keeps growing after duckdb_memory() has
+// already plateaued (sipcapture/homer#1074). An explicit true still turns the
+// cache on.
+func ApplyWritePathExternalFileCache(db *sql.DB, enabled *bool, who string) {
+	if db == nil {
+		return
+	}
+	on, reason := false, "write path"
+	if enabled != nil {
+		on = *enabled
+		reason = "explicit"
+	}
+	setExternalFileCache(db, on, reason, who)
+}
+
+func setExternalFileCache(db *sql.DB, on bool, reason, who string) {
+	if _, err := db.Exec(fmt.Sprintf("SET enable_external_file_cache = %t", on)); err != nil {
+		logger.Warn(fmt.Sprintf("DuckDB tuning (%s): SET enable_external_file_cache = %t failed: %v", who, on, err))
+		return
+	}
+	logger.Info("DuckDB tuning: external file cache set",
+		"where", who, "enable_external_file_cache", on, "reason", reason)
+}
+
+func allLocalLakePaths(paths []string) bool {
+	seen := false
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if IsRemoteLakeDataPath(p) {
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 // AutoThreads is the writer/node default when tuning.threads is 0:

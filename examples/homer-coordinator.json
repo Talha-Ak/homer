@@ -42,13 +42,22 @@
     "transaction_view_max_opens": 3,
     "ip_alias_cache_ttl_sec": 30,
     "jwt": {
-      "secret": "change-this-to-a-secure-random-string-in-production",
+      "secret": "",
       "expire_hours": 24
     },
     "auth": { "type": "internal" },
     "api_settings": {
       "enable_token_access": false,
       "auth_token_header": "Auth-Token"
+    },
+    "decoder_shark": {
+      "active": false,
+      "bin": "/usr/bin/tshark",
+      "param": "",
+      "protocols": ["1_call", "1_registration", "1_default"],
+      "uid": 0,
+      "gid": 0,
+      "timeout_sec": 15
     }
   },
   "log": {

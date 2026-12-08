@@ -1630,10 +1630,8 @@ paths:
           $ref: "#/components/responses/ServerError"
     post:
       tags: [Agents]
-      summary: Create agent subscription (Auth-Token)
+      summary: Create agent subscription (admin)
       operationId: agentSubscriptionsCreate
-      security:
-        - authTokenHeader: []
       requestBody:
         required: true
         content:
@@ -1651,6 +1649,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/ServerError"
   /agents/subscriptions/{subscriptionId}:
@@ -1677,7 +1677,7 @@ paths:
           $ref: "#/components/responses/ServerError"
     put:
       tags: [Agents]
-      summary: Update agent subscription
+      summary: Update agent subscription (admin)
       operationId: agentSubscriptionsUpdate
       parameters:
         - $ref: "#/components/parameters/AgentSubId"
@@ -1698,13 +1698,15 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/ServerError"
     delete:
       tags: [Agents]
-      summary: Delete agent subscription
+      summary: Delete agent subscription (admin)
       operationId: agentSubscriptionsDelete
       parameters:
         - $ref: "#/components/parameters/AgentSubId"
@@ -1713,6 +1715,8 @@ paths:
           description: Deleted
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -2817,6 +2821,15 @@ components:
           items:
             type: string
           example: ["10.0.0.1", "192.168.0.1"]
+        correlate:
+          type: boolean
+          default: false
+          description: >
+            PCAP/text export only. When true, also export the call legs that the call flow correlates
+            with the requested session id(s) (B2BUA / X-CID, via the enabled correlation script for
+            the proto_type/event_type), instead of only the requested ids. Skipped for event_type
+            "all"; falls back to the requested ids if correlation is unavailable or fails.
+            Applied on POST /transactions/export/pcap, /transactions/export/text, and share export links.
     ProtocolHeader:
       type: object
       properties:
@@ -2973,6 +2986,14 @@ components:
           type: array
           items:
             type: object
+        isup:
+          type: object
+          description: ITU-T Q.763 decode of an application/isup SIP body, when the message is SIP-I.
+        shark:
+          description: tshark -T json dissection when coordinator.decoder_shark.active is true.
+        shark_error:
+          type: string
+          description: tshark failure. The rest of the decode is still returned.
     MessageDecodedResponse:
       type: object
       properties:

@@ -58,10 +58,11 @@ The UI (`src/ui/src/loginProviders.ts`, `LoginPage.tsx`):
 ## OAuth2 flow and JWT
 
 1. **`GET /api/v4/auth/oauth2/{provider}/redirect`** — Coordinator builds the IdP **authorize** URL (OAuth2 `state` + optional **PKCE**), then HTTP 302 to the IdP.
-2. **`GET /api/v4/auth/oauth2/{provider}/callback`** — IdP returns **`code`**; coordinator validates **`state`**, exchanges **`code`** for tokens at **`token_url`**, loads the user from **`profile_url`**, maps or creates a DuckDB **`users`** row, then issues a **short-lived one-time token** and redirects the browser to **`callback_url`** with **`?token=<one-time>`** (or **`?oauth_error=`** on failure). Redirect targets are validated: configure **`callback_url`** on the provider; user-supplied absolute `redirect_uri` values are not accepted unless they match that origin (see [AUTH_LDAP_AND_OAUTH.md — Redirect URL safety](AUTH_LDAP_AND_OAUTH.md#redirect-url-safety)).
-3. **`POST /api/v4/auth/oauth2/token`** with body `{"token":"<one-time>"}` — Consumes the one-time token once and returns **`data.token`** as the **JWT** session (same shape as password login).
+2. **`GET /api/v4/auth/oauth2/{provider}/callback`** — IdP returns **`code`**; coordinator validates **`state`**, exchanges **`code`** for tokens at **`token_url`**, loads the user from **`profile_url`**, and finds the DuckDB user by OIDC **`iss` + `sub`**. A new row is created only when provisioning is enabled and the name is free. The browser is redirected to **`callback_url`** with **`?token=<one-time>`**, or **`?oauth_link=`** when the IdP username matches an unbound local account (password proof required; the local account is not signed in), or **`?oauth_error=`** on failure. Redirect targets are validated: a configured **`callback_url`** is used and a query `redirect_uri` is ignored; if `callback_url` is empty, `redirect_uri` may only be a local path (see [AUTH_LDAP_AND_OAUTH.md — Redirect URL safety](AUTH_LDAP_AND_OAUTH.md#redirect-url-safety)).
+3. **`POST /api/v4/auth/oauth2/token`** with body `{"token":"<one-time>"}` — Consumes the one-time login token once and returns **`data.token`** as the **JWT** session (same shape as password login). An **`oauth_link`** token is rejected here.
+4. **`POST /api/v4/auth/oauth2/link`** with body `{"token":"<oauth_link>","password":"<local password>"}` or `{"token":"<oauth_link>","create":true}` — Links the identity after the local password, or creates a separate user when provisioning is enabled. `create` is rejected when **`skip_auto_provision`** is true.
 
-The **bundled UI** (`src/ui/src/App.tsx`) reads **`oauth_error`** from the query (toast) and performs the one-time → JWT **POST** when `token` is present (no `Authorization` header on that POST). Custom SPAs must do the same.
+The **bundled UI** (`src/ui/src/App.tsx`) reads **`oauth_error`** from the query (toast), performs the one-time → JWT **POST** when `token` is present, and shows the link form when **`oauth_link`** is present (no `Authorization` header on those POSTs). Custom SPAs must do the same.
 
 API clients and SPAs should **exchange** the query `token` for the JWT and then send **`Authorization: Bearer <jwt>`** on subsequent calls. One-time tokens are **not** JWTs and will not validate as Bearer credentials (sending them as Bearer causes `401` on `/me` and other protected routes).
 
@@ -77,8 +78,29 @@ API clients and SPAs should **exchange** the query `token` for the JWT and then 
   - **Scripts / API clients:** `Authorization: Bearer <jwt>` (unchanged).
   - **WebSocket:** cookie on the handshake when using the UI; API clients may pass `?access_token=<jwt>` (browsers cannot set `Authorization` on WS upgrade).
 - **Lifetime:** `coordinator.jwt.expire_hours` (default 24) and `coordinator.jwt.secret`. If `secret` is empty in config, Homer generates and persists **`/.homer_jwt_secret`** beside `settings_db_path` at startup ([SECURITY.md](./SECURITY.md)).
-- **Cookie settings** (`coordinator.jwt`): `cookie_enable` (default true), `cookie_name` (default `homer_session`), `cookie_same_site` (`Lax` | `Strict` | `None`), `cookie_secure` (optional; auto from TLS / `X-Forwarded-Proto`).
-- **CSRF:** Cookie-authenticated **POST/PUT/PATCH/DELETE** requests validate `Origin` / `Referer` against the request host (defense in depth with `SameSite=Lax`).
+- **Cookie settings** (`coordinator.jwt`): `cookie_enable` (default true), `cookie_name` (default `homer_session`), `cookie_same_site` (`Lax` | `Strict` | `None`), `cookie_secure` (optional; auto from TLS / `X-Forwarded-Proto`), `cookie_trusted_origins` (optional list of public UI origins, see below).
+- **CSRF:** Cookie-authenticated **POST/PUT/PATCH/DELETE** requests validate `Origin` / `Referer` against the request host (defense in depth with `SameSite=Lax`). `X-Forwarded-Host` is **not** trusted for this check: any client can set it, so it would let a cross-origin request pass.
+
+### Reverse proxy that rewrites `Host`
+
+If the proxy in front of the coordinator forwards requests with its upstream address as `Host` (for example nginx `proxy_pass` without `proxy_set_header Host $host`, or Go `httputil.ReverseProxy` with `SetURL`), the browser's `Origin: https://homer.example.com` no longer matches the request host and every cookie-authenticated search, save, or delete returns **403 `CSRF validation failed`**.
+
+Fix it in one of two ways:
+
+1. Preserve the original host at the proxy (nginx: `proxy_set_header Host $host;`). No Homer config change is needed.
+2. List the public UI origin explicitly:
+
+   ```json
+   "coordinator": {
+     "jwt": {
+       "cookie_trusted_origins": ["https://homer.example.com"]
+     }
+   }
+   ```
+
+   Environment form: `HOMER_COORDINATOR_JWT_COOKIE_TRUSTED_ORIGINS_0=https://homer.example.com`.
+
+Each entry must be `scheme://host[:port]` (no path, query, wildcard, or userinfo). Default ports are dropped (`https://h:443` equals `https://h`). An invalid entry makes the coordinator refuse to start.
 - **Logout / revocation:** JWT **`jti`** is the session id. **`DELETE /api/v4/auth/sessions/current`** revokes the caller’s session and clears the cookie (bundled UI logout). **`DELETE /api/v4/auth/sessions/{sessionId}`** revokes a specific `jti` when it matches the Bearer/cookie session.
 
 ### Why not sessionStorage only?
@@ -112,11 +134,13 @@ When a valid row is found, the request is treated as authenticated with a **synt
 
 Tokens support optional **expiry**, **call limits**, and **active** flag; the server increments usage on successful lookups.
 
+**MCP module use case:** set `mcp.homer_auth_header` (e.g. `Auth-Token`) so `mcp.homer_token` holds one of these static, non-expiring secrets instead of a 24h JWT — avoids needing to redeploy Homer's config daily since Homer has no config hot-reload. See [MCP.md § Security](MCP.md#11-security).
+
 ### OAuth-only: CLI / scripts without password login
 
 `coordinator.auth.disable_password_login: true` hides the username/password form **and** rejects `POST /api/v4/auth/sessions` with **403**. Username/password API login (including `homer search --user/--pass`) does not work in that mode.
 
-Use an **admin Auth-Token** for automation instead. Alias CRUD (`POST`/`PUT`/`DELETE /api/v4/aliases`) requires admin: create the token while signed in as an admin user so `user_object.user_group` is `admin`.
+Use an **admin Auth-Token** for automation instead. Alias CRUD (`POST`/`PUT`/`DELETE /api/v4/aliases`), agent-subscription writes (`POST`/`PUT`/`DELETE /api/v4/agents/subscriptions`), and `DELETE /api/v4/alerts` require admin: create the token while signed in as an admin user so `user_object.user_group` is `admin`. `POST /api/v4/alerts` stays open to any valid token so a Grafana webhook can ingest alerts.
 
 1. Set `coordinator.api_settings.enable_token_access` to `true` and restart.
 2. Sign in once via OAuth as an admin (Settings → Auth tokens).

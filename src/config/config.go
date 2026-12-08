@@ -35,6 +35,8 @@ func HashPassword(password string) (string, error) {
 
 // Config is the main configuration structure for Homer Server
 type Config struct {
+	// Stateless requires external durable storage and explicitly configured secrets.
+	Stateless   bool              `json:"stateless" mapstructure:"stateless" default:"false"`
 	Ingest      IngestConfig      `json:"ingest" mapstructure:"ingest"`
 	Storage     StorageConfig     `json:"storage" mapstructure:"storage"`
 	Node        NodeConfig        `json:"node" mapstructure:"node"`
@@ -334,6 +336,9 @@ type StorageConfig struct {
 
 // NodeConfig configures the FlightSQL node module
 type NodeConfig struct {
+	// LocalSecretsDir overrides the directory for generated authentication secrets.
+	LocalSecretsDir string `json:"local_secrets_dir" mapstructure:"local_secrets_dir"`
+
 	Enable bool `json:"enable" mapstructure:"enable" default:"false"`
 
 	// FlightSQL server settings
@@ -344,6 +349,18 @@ type NodeConfig struct {
 
 	// DuckLake storage for reading
 	DuckLake DuckLakeConfig `json:"ducklake" mapstructure:"ducklake"`
+
+	// DuckDBSandbox turns off DuckDB external access on the node's own query
+	// DuckDB once the lake is attached. Only volume paths, catalog files and
+	// the spill directory stay reachable, so SQL that gets past the validator
+	// still cannot read host files, write elsewhere, ATTACH or LOAD.
+	// nil = enabled (default); set false to opt out.
+	DuckDBSandbox *bool `json:"duckdb_sandbox" mapstructure:"duckdb_sandbox"`
+}
+
+// DuckDBSandboxEnabled reports whether the node query DuckDB is sandboxed.
+func (c *NodeConfig) DuckDBSandboxEnabled() bool {
+	return c == nil || c.DuckDBSandbox == nil || *c.DuckDBSandbox
 }
 
 // SmartRoutingConfig controls time-range node pruning for UI search fan-out.
@@ -355,7 +372,12 @@ type SmartRoutingConfig struct {
 
 // CoordinatorConfig configures the API coordinator module
 type CoordinatorConfig struct {
-	Enable bool `json:"enable" mapstructure:"enable" default:"false"`
+	// LocalSecretsDir overrides the directory for generated authentication secrets.
+	LocalSecretsDir string `json:"local_secrets_dir" mapstructure:"local_secrets_dir"`
+
+	// Inherited from the top-level stateless setting.
+	Stateless bool `json:"-" mapstructure:"-"`
+	Enable    bool `json:"enable" mapstructure:"enable" default:"false"`
 
 	// SmartRouting: skip nodes with no data in the query time range (UI path).
 	SmartRouting SmartRoutingConfig `json:"smart_routing" mapstructure:"smart_routing"`
@@ -366,7 +388,8 @@ type CoordinatorConfig struct {
 	// Nodes to query via FlightSQL
 	Nodes []NodeEndpoint `json:"nodes" mapstructure:"nodes"`
 
-	// DuckDB file path for users/settings storage
+	// DuckDB file path or PostgreSQL connection string for users/settings storage.
+	SettingsDBType string `json:"settings_db_type" mapstructure:"settings_db_type" default:"sqlite"`
 	SettingsDBPath string `json:"settings_db_path" mapstructure:"settings_db_path" default:"/var/lib/homer/homer_settings.duckdb"`
 
 	// LakeName is the DuckLake catalog name used in all SQL queries.
@@ -436,6 +459,10 @@ type CoordinatorConfig struct {
 	// governs what the coordinator itself is willing to forward to the UI.
 	HepStream CoordinatorHepStreamConfig `json:"hep_stream" mapstructure:"hep_stream"`
 
+	// DecoderShark runs tshark on the message PCAP when Decode is clicked,
+	// the same external dissector HOMER 7 exposed as decoder_shark.
+	DecoderShark DecoderSharkConfig `json:"decoder_shark" mapstructure:"decoder_shark"`
+
 	// Widgets configures dashboard widget picker categories (see widgets.control).
 	Widgets WidgetsConfig `json:"widgets" mapstructure:"widgets"`
 
@@ -455,6 +482,26 @@ type CoordinatorConfig struct {
 
 	// MCP runtime settings propagated from top-level config in modular startup.
 	MCP MCPConfig `json:"-" mapstructure:"-"`
+}
+
+// DecoderSharkConfig is the HOMER 7 decoder_shark block. When active, Decode
+// writes the message to a PCAP and pipes it to tshark -T json.
+type DecoderSharkConfig struct {
+	// Active enables the external decoder. Off by default.
+	Active bool `json:"active" mapstructure:"active" default:"false"`
+	// Bin is the tshark executable. Default /usr/bin/tshark.
+	Bin string `json:"bin" mapstructure:"bin" default:"/usr/bin/tshark"`
+	// Param is extra tshark arguments, split on whitespace (for example "-d udp.port==5060,sip").
+	Param string `json:"param" mapstructure:"param"`
+	// Protocols limits decode to "proto_event" keys such as "1_call".
+	// Empty means every protocol.
+	Protocols []string `json:"protocols" mapstructure:"protocols"`
+	// UID and GID are applied together when the coordinator runs as root.
+	// Leave both at 0 to keep the current user.
+	UID uint32 `json:"uid" mapstructure:"uid"`
+	GID uint32 `json:"gid" mapstructure:"gid"`
+	// TimeoutSec bounds one tshark invocation. Default 15.
+	TimeoutSec int `json:"timeout_sec" mapstructure:"timeout_sec" default:"15"`
 }
 
 // CorrelationScriptingConfig configures the Lua correlation engine used by the
@@ -524,15 +571,29 @@ type CoordinatorHepStreamConfig struct {
 
 // MCPConfig configures MCP stdio server module.
 type MCPConfig struct {
-	Enable            bool         `json:"enable" mapstructure:"enable" default:"false"`
-	Mode              string       `json:"mode" mapstructure:"mode" default:"hybrid"` // hybrid|structured|sql
-	HomerBaseURL      string       `json:"homer_base_url" mapstructure:"homer_base_url" default:"http://127.0.0.1:8080"`
-	HomerToken        string       `json:"homer_token" mapstructure:"homer_token" default:""`
+	Enable       bool   `json:"enable" mapstructure:"enable" default:"false"`
+	Mode         string `json:"mode" mapstructure:"mode" default:"hybrid"` // hybrid|structured|sql
+	HomerBaseURL string `json:"homer_base_url" mapstructure:"homer_base_url" default:"http://127.0.0.1:8080"`
+	HomerToken   string `json:"homer_token" mapstructure:"homer_token" default:""`
+	// HomerAuthHeader, when non-empty, is the raw header name (e.g. "Auth-Token")
+	// used to send HomerToken as a static Coordinator Auth-Token secret instead
+	// of "Authorization: Bearer <jwt>". Empty (default) preserves the existing
+	// Bearer-JWT behavior. Pair with a long-lived secret created via
+	// POST /api/v4/auth-tokens while coordinator.api_settings.enable_token_access
+	// is true.
+	HomerAuthHeader   string       `json:"homer_auth_header" mapstructure:"homer_auth_header" default:""`
 	DefaultLimit      int          `json:"default_limit" mapstructure:"default_limit" default:"100"`
 	SQLDefaultLimit   int          `json:"sql_default_limit" mapstructure:"sql_default_limit" default:"100"`
 	RequestTimeoutSec int          `json:"request_timeout_sec" mapstructure:"request_timeout_sec" default:"30"`
 	LLM               MCPLLMConfig `json:"llm" mapstructure:"llm"`
 }
+
+// DefaultMCPLLMModel is the Chat Completions model used when mcp.llm.model
+// is unset. gpt-4o-mini (snapshot gpt-4o-mini-2024-07-18) shuts down on
+// 2027-01-14; OpenAI's recommended replacement is gpt-6-luna.
+// The Model struct tag below must stay equal to this constant: go-defaults
+// reads the tag, and the other default sites use the constant.
+const DefaultMCPLLMModel = "gpt-6-luna"
 
 // MCPLLMConfig configures optional LLM-assisted NL parsing for MCP queries.
 type MCPLLMConfig struct {
@@ -540,7 +601,7 @@ type MCPLLMConfig struct {
 	Provider    string  `json:"provider" mapstructure:"provider" default:"openai"` // currently openai/openai-compatible
 	BaseURL     string  `json:"base_url" mapstructure:"base_url" default:"https://api.openai.com/v1"`
 	APIKey      string  `json:"api_key" mapstructure:"api_key" default:""`
-	Model       string  `json:"model" mapstructure:"model" default:"gpt-4o-mini"`
+	Model       string  `json:"model" mapstructure:"model" default:"gpt-6-luna"`
 	Temperature float64 `json:"temperature" mapstructure:"temperature" default:"0.1"`
 	MaxTokens   int     `json:"max_tokens" mapstructure:"max_tokens" default:"400"`
 	TimeoutSec  int     `json:"timeout_sec" mapstructure:"timeout_sec" default:"15"`
@@ -627,6 +688,9 @@ type FlightSQLServerConfig struct {
 	Port                      int    `json:"port" mapstructure:"port" default:"50055"`
 	AuthToken                 string `json:"auth_token" mapstructure:"auth_token" default:""`
 	CatalogRefreshIntervalSec int    `json:"catalog_refresh_interval_sec" mapstructure:"catalog_refresh_interval_sec" default:"30"`
+	TLSEnable                 bool   `json:"tls_enable" mapstructure:"tls_enable" default:"false"`
+	TLSCert                   string `json:"tls_cert" mapstructure:"tls_cert" default:""`
+	TLSKey                    string `json:"tls_key" mapstructure:"tls_key" default:""`
 }
 
 // DuckDBTuning configures DuckDB engine parameters such as the in-RAM
@@ -655,11 +719,22 @@ type DuckDBTuning struct {
 	// Pin this to a fast SSD volume on busy nodes so spill traffic
 	// does not contend with the catalog disk.
 	TempDirectory string `json:"temp_directory" mapstructure:"temp_directory" default:""`
+	// ExternalFileCache sets DuckDB's enable_external_file_cache. nil = auto,
+	// and auto depends on which process opens the instance. Writer, compaction
+	// and tiering turn it off: they read each small parquet once and delete it,
+	// and the cache then grows RSS past memory_limit (sipcapture/homer#1074).
+	// The node turns it off when every lake path is local and leaves DuckDB's
+	// default (on) when any path is remote, because repeated searches hit the
+	// cache. DuckLake reads its files without cache validation, so a bad
+	// cached range fails searches until restart (sipcapture/homer#1061, #1076).
+	ExternalFileCache *bool `json:"external_file_cache" mapstructure:"external_file_cache"`
 }
 
 // DuckLakeConfig configures DuckLake storage
 type DuckLakeConfig struct {
-	CatalogType   string `json:"catalog_type" mapstructure:"catalog_type" default:"sqlite"` // DuckLake catalog — sqlite
+	// Stateless is inherited from the top-level setting, never a nested override.
+	Stateless     bool   `json:"-" mapstructure:"-"`
+	CatalogType   string `json:"catalog_type" mapstructure:"catalog_type" default:"sqlite"` // DuckLake catalog — sqlite or postgres
 	CatalogPath   string `json:"catalog_path" mapstructure:"catalog_path" default:"homer_catalog.sqlite"`
 	DataPath      string `json:"data_path" mapstructure:"data_path" default:"/var/lib/homer/parquet"`
 	LakeName      string `json:"lake_name" mapstructure:"lake_name" default:"homer_lake"`
@@ -749,7 +824,7 @@ type VolumeConfig struct {
 	Name                  string `json:"name" mapstructure:"name"`                                       // Volume name (e.g., "hot", "cold")
 	Type                  string `json:"type" mapstructure:"type" default:"local"`                       // "local", "s3", or "azure"
 	Path                  string `json:"path" mapstructure:"path"`                                       // Data path: local path, S3 URL (s3://bucket/path/), or Azure URL (az://container/path/)
-	CatalogType           string `json:"catalog_type" mapstructure:"catalog_type" default:"sqlite"`      // DuckLake catalog — sqlite
+	CatalogType           string `json:"catalog_type" mapstructure:"catalog_type" default:"sqlite"`      // DuckLake catalog — sqlite or postgres
 	CatalogPath           string `json:"catalog_path" mapstructure:"catalog_path"`                       // Catalog path for this volume
 	Priority              int    `json:"priority" mapstructure:"priority" default:"0"`                   // Lower = higher priority (writes go to lowest)
 	MaxDataAgeDays        int    `json:"max_data_age_days" mapstructure:"max_data_age_days" default:"0"` // Move data older than N days to next volume (0 = no limit)
@@ -843,6 +918,11 @@ type CompactionConfig struct {
 	// containing a row group above this budget are left alone instead. Expect peak
 	// RSS several times the budget. 0 = engine default (256MB).
 	MaxRowGroupBytes int64 `json:"max_row_group_bytes" mapstructure:"max_row_group_bytes" default:"0"`
+	// MemoryLimit is the DuckDB memory_limit of the dedicated compaction
+	// instance (e.g. "2GB"). Compaction runs on its own DuckDB so a fatal merge
+	// error cannot take ingest and search down; this budget is in addition to
+	// storage.ducklake.tuning.memory_limit. Empty = 2GB.
+	MemoryLimit string `json:"memory_limit" mapstructure:"memory_limit" default:""`
 }
 
 // S3Config configures S3 storage for DuckLake
@@ -909,10 +989,16 @@ type NodeEndpoint struct {
 	Host string `json:"host" mapstructure:"host"`
 	Port int    `json:"port" mapstructure:"port" default:"50051"`
 	// FlightSQLPort is the node's Apache Arrow FlightSQL gRPC port (Grafana). Zero = not used by coordinator FlightSQL proxy.
-	FlightSQLPort int    `json:"flightsql_port" mapstructure:"flightsql_port" default:"0"`
-	UseTLS        bool   `json:"use_tls" mapstructure:"use_tls" default:"false"`
-	Token         string `json:"token" mapstructure:"token" default:""`
-	Priority      int    `json:"priority" mapstructure:"priority" default:"0"`
+	FlightSQLPort int  `json:"flightsql_port" mapstructure:"flightsql_port" default:"0"`
+	UseTLS        bool `json:"use_tls" mapstructure:"use_tls" default:"false"`
+	// FlightSQLTLS dials FlightSQLPort over verified TLS. Independent of UseTLS.
+	FlightSQLTLS bool `json:"flightsql_tls" mapstructure:"flightsql_tls" default:"false"`
+	// FlightSQLCACert is a PEM CA bundle for FlightSQLTLS. Empty uses the system trust store.
+	FlightSQLCACert string `json:"flightsql_ca_cert" mapstructure:"flightsql_ca_cert" default:""`
+	// FlightSQLServerName is the name verified against the node's certificate. Empty uses Host.
+	FlightSQLServerName string `json:"flightsql_server_name" mapstructure:"flightsql_server_name" default:""`
+	Token               string `json:"token" mapstructure:"token" default:""`
+	Priority            int    `json:"priority" mapstructure:"priority" default:"0"`
 }
 
 // JWTConfig configures JWT authentication
@@ -928,6 +1014,11 @@ type JWTConfig struct {
 	CookieSameSite string `json:"cookie_same_site,omitempty" mapstructure:"cookie_same_site"`
 	// CookieSecure forces the Secure flag; nil = auto (TLS or X-Forwarded-Proto: https).
 	CookieSecure *bool `json:"cookie_secure,omitempty" mapstructure:"cookie_secure"`
+	// CookieTrustedOrigins lists browser origins (scheme://host[:port]) accepted by
+	// the cookie-auth CSRF check in addition to the request's own origin. Set it
+	// to the public UI URL when a reverse proxy rewrites Host. X-Forwarded-Host is
+	// never trusted for this check because clients can set it.
+	CookieTrustedOrigins []string `json:"cookie_trusted_origins,omitempty" mapstructure:"cookie_trusted_origins"`
 }
 
 const (
@@ -952,6 +1043,10 @@ type AuthConfig struct {
 	// DisablePasswordLogin hides internal/LDAP password login from discovery and rejects
 	// POST /api/v4/auth/sessions (OAuth-only deployments).
 	DisablePasswordLogin bool `json:"disable_password_login,omitempty" mapstructure:"disable_password_login" default:"false"`
+	// InternalPosition orders the internal password method in GET /api/v4/auth/providers
+	// against coordinator.ldap.position; the login UI lists methods by ascending position
+	// and preselects the first. Set it above ldap.position to make LDAP the default.
+	InternalPosition int `json:"internal_position,omitempty" mapstructure:"internal_position" default:"0"`
 	// AuthFromInternalString is true when coordinator.auth was the JSON string "internal",
 	// or after normalization when type is "internal" (DuckDB bootstrap path).
 	AuthFromInternalString bool `json:"-" mapstructure:"-"`
@@ -967,8 +1062,9 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 			AdminPasswordHash    string `json:"admin_password_hash,omitempty"`
 			FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 			DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
+			InternalPosition     int    `json:"internal_position,omitempty"`
 		}
-		o := out{Type: "internal"}
+		o := out{Type: "internal", InternalPosition: a.InternalPosition}
 		if u := strings.TrimSpace(a.AdminUser); u != "" && u != "admin" {
 			o.AdminUser = a.AdminUser
 		}
@@ -989,6 +1085,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		AdminPasswordHash    string `json:"admin_password_hash,omitempty"`
 		FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 		DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
+		InternalPosition     int    `json:"internal_position,omitempty"`
 	}
 	return json.Marshal(out{
 		Type:                 strings.TrimSpace(a.Type),
@@ -996,6 +1093,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		AdminPasswordHash:    a.AdminPasswordHash,
 		FallbackAuthType:     strings.TrimSpace(a.FallbackAuthType),
 		DisablePasswordLogin: a.DisablePasswordLogin,
+		InternalPosition:     a.InternalPosition,
 	})
 }
 
@@ -1081,6 +1179,9 @@ type LDAPConfig struct {
 	GroupFilter         string   `json:"group_filter" mapstructure:"group_filter" default:"(memberUid=%s)"`
 	GroupAttribute      []string `json:"group_attributes" mapstructure:"group_attributes"`
 	UseDNForGroupSearch bool     `json:"use_dn_for_group_search" mapstructure:"use_dn_for_group_search" default:"false"`
+	// Position orders LDAP in GET /api/v4/auth/providers against
+	// coordinator.auth.internal_position (lower is listed first and preselected).
+	Position int `json:"position" mapstructure:"position" default:"1"`
 }
 
 // APISettingsConfig mirrors homer-app api_settings for static API tokens (auth_token table).
@@ -1115,7 +1216,17 @@ type OAuthProviderConfig struct {
 	ProfileURL   string   `json:"profile_url" mapstructure:"profile_url"`
 	Scopes       []string `json:"scopes" mapstructure:"scopes"`
 	UsePKCE      bool     `json:"use_pkce" mapstructure:"use_pkce"`
-	// SkipAutoProvision when true: user must already exist in DuckDB (matched by username or email).
+	// Issuer is the OIDC issuer (the iss claim). Used when userinfo and the ID
+	// token both omit iss. Trailing slashes are ignored. Set this to the
+	// provider's issuer string so the binding stays stable.
+	Issuer string `json:"issuer" mapstructure:"issuer"`
+	// LinkByEmail, when true, attaches a verified (email_verified) address to
+	// an existing non-admin user that has no OAuth binding yet. Default false.
+	// Admin accounts are never matched this way.
+	LinkByEmail bool `json:"link_by_email" mapstructure:"link_by_email" default:"false"`
+	// SkipAutoProvision when true: a login succeeds only when this iss+sub is
+	// already linked, or the user proves the local password once. Username and
+	// email are not login keys. No new row is created.
 	SkipAutoProvision bool     `json:"skip_auto_provision" mapstructure:"skip_auto_provision"`
 	AdminGroups       []string `json:"admin_groups" mapstructure:"admin_groups"`
 	GroupClaim        string   `json:"group_claim" mapstructure:"group_claim"`
@@ -1310,14 +1421,25 @@ func Load(configPath string) (*Config, error) {
 
 	migrateCoordinatorOAuth2(&cfg, v)
 
-	// Legacy safety net for fields that don't carry struct tags yet.
-	applyDefaults(&cfg)
+	// Validate backend/path pairs before defaults can persist local secrets.
+	settingsType, err := ResolveSettingsDBType(cfg.Coordinator.SettingsDBType, cfg.Coordinator.SettingsDBPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Coordinator.SettingsDBType = settingsType
 
-	if err := normalizeCoordinatorAuth(&cfg.Coordinator); err != nil {
+	if err := validateDuckLakeCatalogTypes(&cfg); err != nil {
 		return nil, err
 	}
 
-	if err := validateDuckLakeCatalogTypes(&cfg); err != nil {
+	// Legacy safety net for fields that don't carry struct tags yet.
+	applyDefaults(&cfg)
+
+	if err := validateStateless(&cfg); err != nil {
+		return nil, err
+	}
+
+	if err := normalizeCoordinatorAuth(&cfg.Coordinator); err != nil {
 		return nil, err
 	}
 
@@ -1326,6 +1448,14 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	if err := validateVolumeTypes(&cfg); err != nil {
+		return nil, err
+	}
+
+	if err := validateLocalNodeFlightSQLTLS(&cfg); err != nil {
+		return nil, err
+	}
+
+	if err := normalizeCookieTrustedOrigins(&cfg); err != nil {
 		return nil, err
 	}
 
@@ -1381,37 +1511,39 @@ func EnsureNodeDuckLakeVolumes(dl *DuckLakeConfig) {
 	dl.Volumes = []VolumeConfig{vol}
 }
 
-// validateDuckLakeCatalogTypes ensures catalog_type is sqlite (or empty).
+// validateDuckLakeCatalogTypes accepts SQLite paths or PostgreSQL catalog DSNs.
 func validateDuckLakeCatalogTypes(cfg *Config) error {
-	check := func(field, v string) error {
-		s := strings.TrimSpace(v)
-		if s == "" {
-			return nil
+	check := func(field string, typ *string, path string) error {
+		value, err := ResolveCatalogType(*typ, path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
 		}
-		if strings.EqualFold(s, "sqlite") {
-			return nil
-		}
-		return fmt.Errorf("%s: DuckLake catalog — sqlite (got %q)", field, v)
+		*typ = value
+		return nil
 	}
-	if err := check("storage.ducklake.catalog_type", cfg.Storage.DuckLake.CatalogType); err != nil {
+	if err := check("storage.ducklake.catalog_type", &cfg.Storage.DuckLake.CatalogType, cfg.Storage.DuckLake.CatalogPath); err != nil {
 		return err
 	}
-	for i, v := range cfg.Storage.DuckLake.Volumes {
-		if err := check(fmt.Sprintf("storage.ducklake.volumes[%d].catalog_type", i), v.CatalogType); err != nil {
-			return err
-		}
-	}
-	for i, v := range cfg.Storage.DuckLake.StoragePolicy.Volumes {
-		if err := check(fmt.Sprintf("storage.ducklake.storage_policy.volumes[%d].catalog_type", i), v.CatalogType); err != nil {
-			return err
-		}
-	}
-	if err := check("node.ducklake.catalog_type", cfg.Node.DuckLake.CatalogType); err != nil {
+	if err := check("node.ducklake.catalog_type", &cfg.Node.DuckLake.CatalogType, cfg.Node.DuckLake.CatalogPath); err != nil {
 		return err
 	}
-	for i, v := range cfg.Node.DuckLake.Volumes {
-		if err := check(fmt.Sprintf("node.ducklake.volumes[%d].catalog_type", i), v.CatalogType); err != nil {
-			return err
+	if cfg.Storage.DuckLake.CatalogType == "postgres" && cfg.Storage.DuckLake.ShardCount > 1 && cfg.Storage.DuckLake.StoragePolicy.Enable {
+		return fmt.Errorf("PostgreSQL DuckLake sharding cannot be combined with storage_policy: tiering currently manages a single hot catalog")
+	}
+	lists := []struct {
+		name    string
+		volumes []VolumeConfig
+	}{
+		{"storage.ducklake.volumes", cfg.Storage.DuckLake.Volumes},
+		{"storage.ducklake.storage_policy.volumes", cfg.Storage.DuckLake.StoragePolicy.Volumes},
+		{"node.ducklake.volumes", cfg.Node.DuckLake.Volumes},
+	}
+	for _, list := range lists {
+		for i := range list.volumes {
+			v := &list.volumes[i]
+			if err := check(fmt.Sprintf("%s[%d].catalog_type", list.name, i), &v.CatalogType, v.CatalogPath); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1455,6 +1587,40 @@ func validateVolumeTypes(cfg *Config) error {
 	for i, v := range cfg.Node.DuckLake.Volumes {
 		if err := check(fmt.Sprintf("node.ducklake.volumes[%d].type", i), v.Type); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// validateLocalNodeFlightSQLTLS rejects an all-in-one setup where the local
+// node's FlightSQL listener requires TLS but the coordinator's own dial to
+// it (auto-injected or hand-written in coordinator.nodes) is not marked
+// flightsql_tls. Silently dialing plaintext into a TLS-only listener fails
+// every proxied query with an opaque "error reading server preface", so
+// this is caught at config load with a fix-it message instead. There is no
+// safe default flightsql_ca_cert / flightsql_server_name to inject here:
+// the node certificate's SAN and trust anchor are operator-chosen.
+func validateLocalNodeFlightSQLTLS(cfg *Config) error {
+	if !cfg.Node.Enable || !cfg.Node.FlightSQLServer.Enable || !cfg.Node.FlightSQLServer.TLSEnable {
+		return nil
+	}
+	// Only the coordinator's own FlightSQL proxy dials coordinator.nodes.
+	// If it's disabled, or the coordinator itself is disabled, nothing
+	// dials the local listener at all, so there's nothing to protect.
+	if !cfg.Coordinator.Enable || !cfg.Coordinator.FlightSQLServer.Enable {
+		return nil
+	}
+	for i, n := range cfg.Coordinator.Nodes {
+		if !IsLoopbackBindHost(n.Host) || n.Port != cfg.Node.FlightServer.Port || n.FlightSQLPort <= 0 {
+			continue
+		}
+		if !n.FlightSQLTLS {
+			return fmt.Errorf(
+				"coordinator.nodes[%d] (%q) dials the local node's FlightSQL listener at 127.0.0.1:%d, "+
+					"but node.flightsql_server.tls_enable is true and this node entry does not set flightsql_tls; "+
+					"set coordinator.nodes[%d].flightsql_tls=true plus flightsql_ca_cert and flightsql_server_name "+
+					"matching the node certificate's SAN, or disable node.flightsql_server.tls_enable",
+				i, n.Name, n.FlightSQLPort, i)
 		}
 	}
 	return nil
@@ -1595,6 +1761,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("coordinator.ldap.admin_mode", false)
 	v.SetDefault("coordinator.ldap.user_mode", false)
 	v.SetDefault("coordinator.ldap.use_dn_for_group_search", false)
+	v.SetDefault("coordinator.ldap.position", 1)
+	v.SetDefault("coordinator.auth.internal_position", 0)
 
 	// Coordinator Lua correlation defaults.
 	//
@@ -1664,13 +1832,14 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mcp.enable", false)
 	v.SetDefault("mcp.mode", "hybrid")
 	v.SetDefault("mcp.homer_base_url", "http://127.0.0.1:8080")
+	v.SetDefault("mcp.homer_auth_header", "")
 	v.SetDefault("mcp.default_limit", 100)
 	v.SetDefault("mcp.sql_default_limit", 100)
 	v.SetDefault("mcp.request_timeout_sec", 30)
 	v.SetDefault("mcp.llm.enable", false)
 	v.SetDefault("mcp.llm.provider", "openai")
 	v.SetDefault("mcp.llm.base_url", "https://api.openai.com/v1")
-	v.SetDefault("mcp.llm.model", "gpt-4o-mini")
+	v.SetDefault("mcp.llm.model", DefaultMCPLLMModel)
 	v.SetDefault("mcp.llm.temperature", 0.1)
 	v.SetDefault("mcp.llm.max_tokens", 400)
 	v.SetDefault("mcp.llm.timeout_sec", 15)
@@ -1690,6 +1859,9 @@ func setDefaults(v *viper.Viper) {
 
 // applyDefaults applies default values for missing fields
 func applyDefaults(cfg *Config) {
+	cfg.Coordinator.Stateless = cfg.Stateless
+	cfg.Storage.DuckLake.Stateless = cfg.Stateless
+	cfg.Node.DuckLake.Stateless = cfg.Stateless
 	// Ingest defaults
 	if cfg.Ingest.UDP.Port == 0 {
 		cfg.Ingest.UDP.Port = 9060
@@ -1741,6 +1913,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Coordinator.QueryTimeoutSec <= 0 {
 		cfg.Coordinator.QueryTimeoutSec = 30
+	}
+	if cfg.Coordinator.SettingsDBType == "" {
+		cfg.Coordinator.SettingsDBType = "sqlite"
 	}
 	if cfg.Coordinator.SettingsDBPath == "" {
 		cfg.Coordinator.SettingsDBPath = "/var/lib/homer/homer_settings.duckdb"
@@ -1926,7 +2101,7 @@ func applyDefaults(cfg *Config) {
 		cfg.MCP.LLM.BaseURL = "https://api.openai.com/v1"
 	}
 	if cfg.MCP.LLM.Model == "" {
-		cfg.MCP.LLM.Model = "gpt-4o-mini"
+		cfg.MCP.LLM.Model = DefaultMCPLLMModel
 	}
 	if cfg.MCP.LLM.TimeoutSec <= 0 {
 		cfg.MCP.LLM.TimeoutSec = 15
@@ -1935,18 +2110,28 @@ func applyDefaults(cfg *Config) {
 		cfg.MCP.LLM.MaxTokens = 400
 	}
 
+	// Official Compose used to ship these strings. They are public, so treat
+	// them as unset and let the generators below persist a random value
+	// (GHSA-9crr-mrfj-hjxr).
+	cfg.Coordinator.JWT.Secret = DiscardShippedPlaceholderSecret("coordinator.jwt.secret", cfg.Coordinator.JWT.Secret)
+	cfg.Node.FlightServer.AuthToken = DiscardShippedPlaceholderSecret("node.flight_server.auth_token", cfg.Node.FlightServer.AuthToken)
+	cfg.Node.FlightSQLServer.AuthToken = DiscardShippedPlaceholderSecret("node.flightsql_server.auth_token", cfg.Node.FlightSQLServer.AuthToken)
+	cfg.Coordinator.FlightSQLServer.AuthToken = DiscardShippedPlaceholderSecret("coordinator.flightsql_server.auth_token", cfg.Coordinator.FlightSQLServer.AuthToken)
+	for i := range cfg.Coordinator.Nodes {
+		cfg.Coordinator.Nodes[i].Token = DiscardShippedPlaceholderSecret("coordinator.nodes.token", cfg.Coordinator.Nodes[i].Token)
+	}
+
 	// Resolve node HTTP / Airport Bearer token before wiring coordinator nodes.
 	// Exposed binds (default 0.0.0.0) with empty auth_token get an auto-generated
 	// persisted token (GHSA-rm5w-rqr7-2h54). Loopback-only binds may stay empty.
-	if cfg.Node.Enable {
-		catalogPath := strings.TrimSpace(cfg.Node.DuckLake.CatalogPath)
-		if catalogPath == "" && len(cfg.Node.DuckLake.Volumes) > 0 {
-			catalogPath = strings.TrimSpace(cfg.Node.DuckLake.Volumes[0].CatalogPath)
-		}
+	if cfg.Node.Enable && !cfg.Stateless {
+		catalogPath := NodeCatalogPath(&cfg.Node)
 		tok, _, _, err := ResolveNodeFlightAuthToken(
 			cfg.Node.FlightServer.Host,
 			cfg.Node.FlightServer.AuthToken,
 			catalogPath,
+			cfg.Node.LocalSecretsDir,
+			NodeCatalogType(&cfg.Node),
 		)
 		if err == nil {
 			cfg.Node.FlightServer.AuthToken = tok
@@ -1956,14 +2141,14 @@ func applyDefaults(cfg *Config) {
 			if fsqlTok == "" {
 				fsqlTok = strings.TrimSpace(cfg.Node.FlightServer.AuthToken)
 			}
-			tok, _, _, err := ResolveRequiredAuthToken(fsqlTok, catalogPath)
+			tok, _, _, err := ResolveRequiredAuthToken(fsqlTok, catalogPath, cfg.Node.LocalSecretsDir, NodeCatalogType(&cfg.Node))
 			if err == nil {
 				cfg.Node.FlightSQLServer.AuthToken = tok
 			}
 		}
 	}
 
-	if cfg.Coordinator.Enable && cfg.Coordinator.FlightSQLServer.Enable {
+	if cfg.Coordinator.Enable && cfg.Coordinator.FlightSQLServer.Enable && !cfg.Stateless {
 		fsqlTok := strings.TrimSpace(cfg.Coordinator.FlightSQLServer.AuthToken)
 		if fsqlTok == "" && cfg.Node.Enable {
 			fsqlTok = strings.TrimSpace(cfg.Node.FlightSQLServer.AuthToken)
@@ -1972,9 +2157,18 @@ func applyDefaults(cfg *Config) {
 			}
 		}
 		settingsPath := strings.TrimSpace(cfg.Coordinator.SettingsDBPath)
-		tok, _, _, err := ResolveRequiredAuthToken(fsqlTok, settingsPath)
+		tok, _, _, err := ResolveRequiredAuthToken(fsqlTok, settingsPath, cfg.Coordinator.LocalSecretsDir, cfg.Coordinator.SettingsDBType)
 		if err == nil {
 			cfg.Coordinator.FlightSQLServer.AuthToken = tok
+		}
+	}
+
+	if cfg.Stateless {
+		if cfg.Node.FlightSQLServer.AuthToken == "" {
+			cfg.Node.FlightSQLServer.AuthToken = cfg.Node.FlightServer.AuthToken
+		}
+		if cfg.Coordinator.FlightSQLServer.AuthToken == "" && cfg.Node.Enable {
+			cfg.Coordinator.FlightSQLServer.AuthToken = cfg.Node.FlightSQLServer.AuthToken
 		}
 	}
 
@@ -2131,7 +2325,7 @@ func SaveExample(path string) error {
 				},
 			},
 			JWT: JWTConfig{
-				Secret:      "change-me-in-production",
+				Secret:      "",
 				ExpireHours: 24,
 			},
 			Auth: AuthConfig{
@@ -2145,6 +2339,7 @@ func SaveExample(path string) error {
 			Mode:              "hybrid",
 			HomerBaseURL:      "http://127.0.0.1:8080",
 			HomerToken:        "",
+			HomerAuthHeader:   "",
 			DefaultLimit:      100,
 			SQLDefaultLimit:   100,
 			RequestTimeoutSec: 30,
@@ -2153,7 +2348,7 @@ func SaveExample(path string) error {
 				Provider:    "openai",
 				BaseURL:     "https://api.openai.com/v1",
 				APIKey:      "",
-				Model:       "gpt-4o-mini",
+				Model:       DefaultMCPLLMModel,
 				Temperature: 0.1,
 				MaxTokens:   400,
 				TimeoutSec:  15,

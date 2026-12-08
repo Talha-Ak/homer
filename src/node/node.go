@@ -29,6 +29,7 @@ import (
 	airport "github.com/hugr-lab/airport-go"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
+	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"github.com/sipcapture/homer-core/src/stream/hepstream"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
@@ -39,9 +40,11 @@ import (
 
 // VolumeInfo represents an attached storage volume
 type VolumeInfo struct {
-	Name     string // Volume name (e.g., "hot", "cold")
-	LakeName string // DuckLake name (e.g., "homer_lake_hot")
-	Path     string // Data path
+	CatalogPath string               `json:"-"` // Resolved database for maintenance coordination
+	CatalogType ducklake.CatalogType `json:"-"`
+	Name        string               // Volume name (e.g., "hot", "cold")
+	LakeName    string               // DuckLake name (e.g., "homer_lake_hot")
+	Path        string               // Data path
 }
 
 // Node is the FlightSQL node module
@@ -52,8 +55,10 @@ type Node struct {
 	catalog       *DuckLakeCatalog
 	listener      net.Listener
 	db            *sql.DB
-	sharedDB      *sql.DB // shared with writer module for real-time visibility
-	tieredQueryDB *sql.DB // writer TieredStorageManager DuckDB (homer_lake_hot / _cold)
+	sharedDB      *sql.DB    // shared with writer module for real-time visibility
+	tieredQueryDB *sql.DB    // writer TieredStorageManager DuckDB (homer_lake_hot / _cold)
+	writerDB      *sql.DB    // writer DuckDB for /exec and buffer copies; reads stay on db (see allinone.go)
+	bufferMu      sync.Mutex // one buffer copy at a time on db (see stageBufferTables)
 	mu            sync.RWMutex
 	running       bool
 	volumes       []VolumeInfo // Attached storage volumes for tiered storage
@@ -76,6 +81,11 @@ type Node struct {
 	// When nil the /stream endpoint responds with 503 so the coordinator
 	// can cleanly skip this node during fan-out.
 	broker *hepstream.Broker
+
+	// coldTierWarn remembers the last cold-tiered query error so the same
+	// binder failure is not logged on every API poll (sipcapture/homer#1081).
+	coldTierWarnMu sync.Mutex
+	coldTierWarn   string
 }
 
 // SetBroker wires the live-stream broker into the node so handleStream
@@ -89,19 +99,10 @@ func (n *Node) SetBroker(b *hepstream.Broker) {
 
 // New creates a new Node module
 func New(cfg *config.NodeConfig) (*Node, error) {
-	// Connect to DuckLake database
-	db, err := sql.Open("duckdb", "")
+	// Connect to DuckLake database and get attached volumes
+	db, volumes, err := openNodeDuckDB(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open DuckDB: %w", err)
-	}
-	// Use single connection to ensure ATTACH catalogs are always visible
-	db.SetMaxOpenConns(1)
-
-	// Configure DuckDB for DuckLake and get attached volumes
-	volumes, err := configureDuckLake(db, cfg)
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to configure DuckLake: %w", err)
+		return nil, err
 	}
 
 	// Create DuckLake catalog with volume support
@@ -201,7 +202,7 @@ func (n *Node) Start() error {
 	mux.HandleFunc("/health", n.handleHealth)
 	mux.HandleFunc("/vacuum", withBearerAuth(authTok, n.handleVacuum))
 	mux.HandleFunc("/metadata/stats", withBearerAuth(authTok, n.handleMetadataStats))
-	mux.HandleFunc("/stream", n.handleStream)
+	mux.HandleFunc("/stream", withBearerAuth(authTok, n.handleStream))
 
 	n.httpServer = &http.Server{
 		Addr:         httpAddr,
@@ -355,16 +356,8 @@ func (n *Node) refreshCatalog() {
 	n.refreshMu.Lock()
 	defer n.refreshMu.Unlock()
 
-	newDB, err := sql.Open("duckdb", "")
+	newDB, newVolumes, err := openNodeDuckDB(n.config)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Node: catalog reconnect failed to open DuckDB: %v", err))
-		return
-	}
-	newDB.SetMaxOpenConns(1)
-
-	newVolumes, err := configureDuckLake(newDB, n.config)
-	if err != nil {
-		_ = newDB.Close()
 		logger.Error(fmt.Sprintf("Node: catalog reconnect failed: %v", err))
 		return
 	}
@@ -742,6 +735,14 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 	if err := ensureReadOnlySingleStatement(query); err != nil {
 		return nil, nil, err
 	}
+	data, cols, err := scanSelectQuery(ctx, db, query)
+	if err == nil || !staleParquetMagic(err) || !dropStaleParquetCache(ctx, db, err) {
+		return data, cols, err
+	}
+	return scanSelectQuery(ctx, db, query)
+}
+
+func scanSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string]interface{}, []string, error) {
 	rows, err := db.QueryContext(ctx, query) //nolint:rowserrcheck // scanAllSQLRows checks rows.Err
 	if err != nil {
 		return nil, nil, err
@@ -773,6 +774,7 @@ type memoryUnionQueries struct {
 	memSQL      string
 	combinedSQL string
 	ok          bool
+	memTables   []string // writer buffer tables the memory SQL reads
 }
 
 type sharedQueryPlanLog struct {
@@ -780,7 +782,8 @@ type sharedQueryPlanLog struct {
 	lakeSQL     string
 	memSQL      string
 	combinedSQL string
-	lakeChunks  int // number of time chunks the lake sub-query was split into
+	lakeChunks  int      // number of time chunks the lake sub-query was split into
+	memTables   []string // writer buffer tables the memory SQL reads
 }
 
 func normalizeSQLWhitespace(s string) string {
@@ -964,9 +967,78 @@ func sqlSplitSafeForTimestampTopN(sql, baseSQL, orderByClause, limitClause strin
 	return sqlSplitSafeShape(baseSQL, limitClause)
 }
 
+// searchBufferEnabled reports whether node reads should include rows that
+// are still in the writer's in-memory buffers. When it is off, the node
+// runs the lake statement alone. When it is on, a top-N search still keeps
+// LIMIT on that lake statement and merges buffer rows in Go.
+func (n *Node) searchBufferEnabled() bool {
+	return n != nil && n.config != nil && n.config.DuckLake.SearchBuffer
+}
+
+// sqlTopNMergeShape reports whether a search can run on the lake and on the
+// memory buffers as two statements whose rows are merged in Go.
+//
+// The lake statement keeps its own LIMIT (and ORDER BY, when present), so
+// DuckLake can stop after N rows. Wrapping the same scan in an outer
+// UNION ALL forces the lake branch to materialise every matching row first.
+// Coordinator stream searches omit ORDER BY; anything other than
+// "timestamp DESC" stays on the single combined statement.
+func sqlTopNMergeShape(baseSQL, orderByClause, limitClause string) bool {
+	if strings.TrimSpace(limitClause) == "" {
+		return false
+	}
+	order := normalizeSQLWhitespace(orderByClause)
+	if order != "" && order != "order by timestamp desc" {
+		return false
+	}
+	if sqlIsAggregateShape(baseSQL) {
+		return false
+	}
+	upper := strings.ToUpper(baseSQL)
+	selectIdx := strings.Index(upper, "SELECT")
+	fromIdx := strings.Index(upper, "FROM")
+	return selectIdx != -1 && fromIdx > selectIdx+len("SELECT")
+}
+
+// planSharedSelect chooses how a read against the writer's DuckDB runs.
+// mergeSeparately means the lake statement and the memory-buffer statement
+// are executed on their own and combined in Go. timeSlice is the long
+// unfiltered SELECT * case, which still uses the lake top-N strategy.
+func (n *Node) planSharedSelect(sql string) (plan sharedQueryPlanLog, mergeSeparately, timeSlice bool) {
+	plan = sharedQueryPlanLog{
+		mode:        "no_mem_union",
+		lakeSQL:     sql,
+		combinedSQL: sql,
+	}
+	if !n.searchBufferEnabled() {
+		return plan, false, false
+	}
+	mq := n.buildMemoryUnionQueries(sql)
+	if !mq.ok {
+		return plan, false, false
+	}
+	orderByClause, limitClause, baseSQL := extractOrderLimit(sql)
+	if mq.memSQL != "" && sqlTopNMergeShape(baseSQL, orderByClause, limitClause) {
+		plan.mode = "split_lake_and_mem"
+		plan.lakeSQL = mq.lakeSQL
+		plan.memSQL = mq.memSQL
+		plan.combinedSQL = ""
+		plan.memTables = mq.memTables
+		timeSlice = shouldSplitLakeAndMem(sql, baseSQL, orderByClause, limitClause)
+		return plan, true, timeSlice
+	}
+	plan.mode = "single_union"
+	plan.lakeSQL = mq.lakeSQL
+	plan.memSQL = mq.memSQL
+	plan.combinedSQL = mq.combinedSQL
+	plan.memTables = mq.memTables
+	return plan, false, false
+}
+
 func (n *Node) buildMemoryUnionQueries(sql string) memoryUnionQueries {
 	out := memoryUnionQueries{lakeSQL: sql}
-	if n.sharedDB == nil {
+	copyBuffers := n.bufferCopyEnabled()
+	if n.sharedDB == nil && !copyBuffers {
 		return out
 	}
 	upper := strings.ToUpper(strings.TrimSpace(sql))
@@ -1003,6 +1075,12 @@ func (n *Node) buildMemoryUnionQueries(sql string) memoryUnionQueries {
 	tableSuffix := sql[suffixStart:suffixEnd]
 	memTableA := "mem_hep_proto_" + tableSuffix + "_a"
 	memTableB := "mem_hep_proto_" + tableSuffix + "_b"
+	out.memTables = []string{memTableA, memTableB}
+	if copyBuffers {
+		// Copies of the writer buffers live in the node DuckDB's own catalog.
+		memTableA = stagedBufferCatalog + memTableA
+		memTableB = stagedBufferCatalog + memTableB
+	}
 	lakeTableFQN := sql[lakeStart:suffixEnd]
 
 	// Aggregate/GROUP BY/DISTINCT results cannot be unioned row-wise (each
@@ -1089,46 +1167,51 @@ func shouldSplitLakeAndMem(sql, baseSQL, orderByClause, limitClause string) bool
 }
 
 func (n *Node) runSharedSelectWithMemoryPolicy(ctx context.Context, db *sql.DB, sql string) ([]map[string]interface{}, []string, sharedQueryPlanLog, error) {
-	plan := sharedQueryPlanLog{
-		mode:        "no_mem_union",
-		lakeSQL:     sql,
-		combinedSQL: sql,
+	plan, mergeSeparately, timeSlice := n.planSharedSelect(sql)
+	if plan.mode != "no_mem_union" && n.bufferCopyEnabled() {
+		n.bufferMu.Lock()
+		defer n.bufferMu.Unlock()
+		cleanup, err := n.stageBufferTables(ctx, db, plan.memTables, sql)
+		if err != nil {
+			logger.Warn("Node: could not copy writer buffers into the sandboxed DuckDB; searching the lake only", "error", err)
+			plan = sharedQueryPlanLog{mode: "no_mem_union", lakeSQL: sql, combinedSQL: sql}
+			mergeSeparately, timeSlice = false, false
+		} else {
+			defer cleanup()
+		}
 	}
-	mq := n.buildMemoryUnionQueries(sql)
-	if !mq.ok {
-		data, cols, err := runSelectQuery(ctx, db, sql)
+	if !mergeSeparately {
+		query := sql
+		if plan.mode == "single_union" {
+			query = plan.combinedSQL
+		}
+		data, cols, err := runSelectQuery(ctx, db, query)
 		return data, cols, plan, err
 	}
-	orderByClause, limitClause, baseSQL := extractOrderLimit(sql)
-	// mq.memSQL is empty for the derived-table rewrite (CTE/aggregate
-	// queries); those must run as a single combined statement.
-	if mq.memSQL != "" && shouldSplitLakeAndMem(sql, baseSQL, orderByClause, limitClause) {
-		plan.mode = "split_lake_and_mem"
-		plan.lakeSQL = mq.lakeSQL
-		plan.memSQL = mq.memSQL
-		plan.combinedSQL = ""
-		limitN := extractSQLLimit(sql)
-		// The lake sub-query (SELECT * ORDER BY timestamp DESC LIMIT N over a long
-		// range) is what OOMs on payload-heavy SIP rows under a small memory_limit.
-		// search.lake_topn_strategy picks how to run it.
-		var lakeData []map[string]interface{}
-		var lakeCols []string
-		var err error
+	limitN := extractSQLLimit(sql)
+	var lakeData []map[string]interface{}
+	var lakeCols []string
+	var err error
+	if timeSlice {
+		// Long unfiltered SELECT * : the lake sub-query OOMs on payload-heavy
+		// SIP rows under a small memory_limit. search.lake_topn_strategy
+		// picks how to run it. Filtered and short searches skip this and keep
+		// ORDER BY / LIMIT on the lake statement.
 		switch n.lakeTopNStrategy() {
 		case lakeTopNFull:
 			plan.mode = "split_lake_and_mem:full"
-			lakeData, lakeCols, err = runSelectQuery(ctx, db, mq.lakeSQL)
+			lakeData, lakeCols, err = runSelectQuery(ctx, db, plan.lakeSQL)
 		case lakeTopNChunked:
 			plan.mode = "split_lake_and_mem:chunked"
-			if fromMs, toMs, ok := memorySplitBoundsMs(mq.lakeSQL); ok {
+			if fromMs, toMs, ok := memorySplitBoundsMs(plan.lakeSQL); ok {
 				lakeData, lakeCols, plan.lakeChunks, err = n.runLakeSplitByTime(
-					ctx, db, mq.lakeSQL, fromMs, toMs, n.lakeChunkMs(), limitN)
+					ctx, db, plan.lakeSQL, fromMs, toMs, n.lakeChunkMs(), limitN)
 			} else {
-				lakeData, lakeCols, err = runSelectQuery(ctx, db, mq.lakeSQL)
+				lakeData, lakeCols, err = runSelectQuery(ctx, db, plan.lakeSQL)
 			}
 		default: // lakeTopNStream (default)
 			plan.mode = "split_lake_and_mem:stream"
-			streamSQL := stripOrderByForStream(mq.lakeSQL)
+			streamSQL := stripOrderByForStream(plan.lakeSQL)
 			plan.lakeSQL = streamSQL
 			lakeData, lakeCols, err = runSelectQuery(ctx, db, streamSQL)
 			if err == nil {
@@ -1138,26 +1221,22 @@ func (n *Node) runSharedSelectWithMemoryPolicy(ctx context.Context, db *sql.DB, 
 				lakeData = sortRowsByTimestampDescLimit(lakeData, limitN)
 			}
 		}
-		if err != nil {
-			return nil, nil, plan, fmt.Errorf("lake query: %w", err)
-		}
-		memData, memCols, err := runSelectQuery(ctx, db, mq.memSQL)
-		if err != nil {
-			return nil, nil, plan, fmt.Errorf("memory query: %w", err)
-		}
-		merged, cols := mergeSelectResults(lakeData, memData, lakeCols, memCols, limitN)
-		return merged, cols, plan, nil
+	} else {
+		lakeData, lakeCols, err = runSelectQuery(ctx, db, plan.lakeSQL)
 	}
-	plan.mode = "single_union"
-	plan.lakeSQL = mq.lakeSQL
-	plan.memSQL = mq.memSQL
-	plan.combinedSQL = mq.combinedSQL
-	data, cols, err := runSelectQuery(ctx, db, mq.combinedSQL)
-	return data, cols, plan, err
+	if err != nil {
+		return nil, nil, plan, fmt.Errorf("lake query: %w", err)
+	}
+	memData, memCols, err := runSelectQuery(ctx, db, plan.memSQL)
+	if err != nil {
+		return nil, nil, plan, fmt.Errorf("memory query: %w", err)
+	}
+	merged, cols := mergeSelectResults(lakeData, memData, lakeCols, memCols, limitN)
+	return merged, cols, plan, nil
 }
 
 func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB *sql.DB, tieredSQL string, tieredDB *sql.DB, originalSQL string) ([]map[string]interface{}, []string, error) {
-	rows1, err := sharedDB.QueryContext(ctx, sharedSQL)
+	rows1, err := queryContextRetryingStaleParquet(ctx, sharedDB, sharedSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("shared query: %w", err)
 	}
@@ -1167,7 +1246,7 @@ func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB
 		return nil, nil, err
 	}
 
-	rows2, err := tieredDB.QueryContext(ctx, tieredSQL)
+	rows2, err := queryContextRetryingStaleParquet(ctx, tieredDB, tieredSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tiered query: %w", err)
 	}
@@ -1280,33 +1359,34 @@ func (n *Node) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if tieredOk && tieredDB != nil {
 		tieredResults, tieredCols, terr := runSelectQuery(r.Context(), tieredDB, tieredUnion)
 		if terr != nil {
-			logger.Warn("Node: cold tiered query failed", "error", terr,
-				"volumes", len(n.volumes), "tieredDB_set", n.tieredQueryDB != nil,
-				"sharedDB_set", n.sharedDB != nil)
-		} else if sqlIsAggregateShape(req.SQL) {
-			// Aggregate rows cannot be merged across DuckDB instances (the
-			// uuid/timestamp dedup keys collapse them). The tiered union
-			// already spans hot+cold with correct aggregate semantics, and
-			// the hot tier shares the writer's catalog, so it covers all
-			// committed data; only unflushed memory-buffer rows are
-			// excluded from aggregates.
-			results, columns = tieredResults, tieredCols
-		} else if len(sharedResults) == 0 {
-			// Shared query returned no rows (e.g. historical range where
-			// the hot catalog is empty). Use the tiered query directly so
-			// that cold data is always included — fixing issue #870 where
-			// Form search returned 0 rows for historical ranges.
-			results, columns = tieredResults, tieredCols
+			n.warnColdTieredQuery(terr)
 		} else {
-			// Merge shared (hot+memory) with tiered (hot+cold). Hot data
-			// may appear twice; the limit trim at the end keeps the most
-			// recent rows and drops late duplicates.
-			limit := extractSQLLimit(req.SQL)
-			if sqlOrderByTimestampAscRegexp.MatchString(req.SQL) {
-				results, columns = mergeSelectResults(results, tieredResults, columns, tieredCols, 0)
-				results = sortMergedRowsForQueryOrder(results, req.SQL, limit)
+			n.noteColdTieredQueryOK()
+			if sqlIsAggregateShape(req.SQL) {
+				// Aggregate rows cannot be merged across DuckDB instances (the
+				// uuid/timestamp dedup keys collapse them). The tiered union
+				// already spans hot+cold with correct aggregate semantics, and
+				// the hot tier shares the writer's catalog, so it covers all
+				// committed data; only unflushed memory-buffer rows are
+				// excluded from aggregates.
+				results, columns = tieredResults, tieredCols
+			} else if len(sharedResults) == 0 {
+				// Shared query returned no rows (e.g. historical range where
+				// the hot catalog is empty). Use the tiered query directly so
+				// that cold data is always included — fixing issue #870 where
+				// Form search returned 0 rows for historical ranges.
+				results, columns = tieredResults, tieredCols
 			} else {
-				results, columns = mergeSelectResults(results, tieredResults, columns, tieredCols, limit)
+				// Merge shared (hot+memory) with tiered (hot+cold). Hot data
+				// may appear twice; the limit trim at the end keeps the most
+				// recent rows and drops late duplicates.
+				limit := extractSQLLimit(req.SQL)
+				if sqlOrderByTimestampAscRegexp.MatchString(req.SQL) {
+					results, columns = mergeSelectResults(results, tieredResults, columns, tieredCols, 0)
+					results = sortMergedRowsForQueryOrder(results, req.SQL, limit)
+				} else {
+					results, columns = mergeSelectResults(results, tieredResults, columns, tieredCols, limit)
+				}
 			}
 		}
 		logger.Info("Node: handleQuery: returning merged results", "rows", len(results), "columns", fmt.Sprintf("%v", columns))
@@ -1327,15 +1407,35 @@ func (n *Node) handleQuery(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ExecInsertRequest is the POST /exec body. Raw SQL is rejected; the node
+// builds a parameterized INSERT from an allowlisted DuckLake schema.
+type ExecInsertRequest struct {
+	SQL       string          `json:"sql"`
+	ProtoType uint32          `json:"proto_type"`
+	SubType   string          `json:"sub_type"`
+	Rows      [][]interface{} `json:"rows"`
+}
+
+const maxExecInsertRows = 512
+
+func (n *Node) execLakeName() string {
+	if n.config != nil && n.config.DuckLake.LakeName != "" {
+		return n.config.DuckLake.LakeName
+	}
+	return "homer_lake"
+}
+
 // handleExec handles POST /exec for coordinator-generated writes (PCAP import).
-// /query stays read-only (GHSA-rm5w-rqr7-2h54); this path allows INSERT only.
+// /query stays read-only (GHSA-rm5w-rqr7-2h54). This path never executes a
+// client-supplied SQL string: table/columns come from GetTableSchemas, values
+// are bound parameters.
 func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	var req QueryRequest
+	var req ExecInsertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, QueryResponse{
 			Success: false,
@@ -1344,23 +1444,40 @@ func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.SQL == "" {
+	if strings.TrimSpace(req.SQL) != "" {
 		writeJSON(w, http.StatusBadRequest, QueryResponse{
 			Success: false,
-			Error:   "SQL query is required",
+			Error:   "raw SQL is not accepted; send proto_type, sub_type, and rows",
 		})
 		return
 	}
 
-	if err := sqlvalidator.ValidateWriteSQL(req.SQL); err != nil {
+	if len(req.Rows) == 0 {
 		writeJSON(w, http.StatusBadRequest, QueryResponse{
 			Success: false,
-			Error:   "SQL validation failed: " + err.Error(),
+			Error:   "rows are required",
+		})
+		return
+	}
+	if len(req.Rows) > maxExecInsertRows {
+		writeJSON(w, http.StatusBadRequest, QueryResponse{
+			Success: false,
+			Error:   fmt.Sprintf("too many rows (max %d)", maxExecInsertRows),
 		})
 		return
 	}
 
-	db := n.queryDB()
+	key := ducklake.TableKey{ProtoType: req.ProtoType, SubType: req.SubType}
+	query, args, err := ducklake.BuildParameterizedInsert(n.execLakeName(), key, req.Rows)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, QueryResponse{
+			Success: false,
+			Error:   err.Error(),
+		})
+		return
+	}
+
+	db := n.execDB()
 	if db == nil {
 		writeJSON(w, http.StatusServiceUnavailable, QueryResponse{
 			Success: false,
@@ -1369,10 +1486,10 @@ func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logger.Info("Node: handleExec", "sql_chars", len(req.SQL))
-	res, err := db.ExecContext(r.Context(), req.SQL)
+	logger.Info("Node: handleExec", "proto_type", req.ProtoType, "sub_type", req.SubType, "rows", len(req.Rows))
+	res, err := db.ExecContext(r.Context(), query, args...)
 	if err != nil {
-		logger.Error("Node: Exec failed", "sql", req.SQL, "error", err)
+		logger.Error("Node: Exec failed", "error", err)
 		writeJSON(w, http.StatusOK, QueryResponse{
 			Success: false,
 			Error:   err.Error(),
@@ -1391,14 +1508,19 @@ func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 // prepareFlightSQLDataSQL applies node query rewrites (tiered volumes + memory union) after Grafana/sqlrewrite.
 func (n *Node) prepareFlightSQLDataSQL(q string) string {
 	q = n.rewriteQueryForVolumes(q)
+	if !n.searchBufferEnabled() || n.bufferCopyEnabled() {
+		// With copied buffers, the copy exists only while an HTTP /query runs.
+		return q
+	}
 	mq := n.buildMemoryUnionQueries(q)
 	if !mq.ok {
 		return q
 	}
 	orderByClause, limitClause, baseSQL := extractOrderLimit(q)
-	if shouldSplitLakeAndMem(q, baseSQL, orderByClause, limitClause) {
-		// FlightSQL prepares a single SQL statement; for wide ranges avoid
-		// the huge lake+mem UNION and keep a lake-only query.
+	if mq.memSQL != "" && sqlTopNMergeShape(baseSQL, orderByClause, limitClause) {
+		// FlightSQL prepares one statement. An outer UNION ALL with the
+		// memory buffers drops the lake LIMIT early-stop. Unflushed rows
+		// are merged in Go on the HTTP /query path.
 		return q
 	}
 	return mq.combinedSQL
@@ -1470,16 +1592,85 @@ func tieredSQLIdentLiteral(s string) string {
 }
 
 // tieredTableExists reports whether main.<tableName> exists in lake <lakeName> on db.
+// lakeName and tableName are taken from the user query, so they are bound
+// parameters rather than interpolated (CodeQL go/sql-injection, alert 49).
 func tieredTableExists(db *sql.DB, lakeName, tableName string) bool {
 	if db == nil {
 		return false
 	}
-	q := fmt.Sprintf(`
+	const q = `
 		SELECT COUNT(*) FROM information_schema.tables
-		WHERE table_catalog = '%s'
+		WHERE table_catalog = ?
 		  AND table_schema = 'main'
-		  AND table_name = '%s'
-	`, tieredSQLIdentLiteral(lakeName), tieredSQLIdentLiteral(tableName))
+		  AND table_name = ?
+	`
+	var count int
+	if err := db.QueryRow(q, lakeName, tableName).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+// lakeTableRef is one base-catalog table mention in a query.
+// main is true for catalog.main.table; false for the two-part catalog.table form.
+type lakeTableRef struct {
+	name string
+	main bool
+}
+
+func (r lakeTableRef) fqn(base string) string {
+	if r.main {
+		return base + ".main." + r.name
+	}
+	return base + "." + r.name
+}
+
+func (r lakeTableRef) qualified(catalog string) string {
+	if r.main {
+		return catalog + ".main." + r.name
+	}
+	return catalog + "." + r.name
+}
+
+type resolvedVolume struct {
+	info VolumeInfo
+	cat  string
+}
+
+// resolveVolumeCatalogs picks the catalog name that is actually attached on db.
+// The node labels volumes homer_lake_<name>, but a hot volume still on the
+// legacy writer catalog is attached as homer_lake (sipcapture/homer#1081).
+// That base name is used for at most one volume, so cold does not re-read hot.
+func (n *Node) resolveVolumeCatalogs(db *sql.DB) []resolvedVolume {
+	base := ""
+	if n.config != nil {
+		base = n.config.DuckLake.LakeName
+	}
+	baseClaimed := false
+	out := make([]resolvedVolume, 0, len(n.volumes))
+	for _, vol := range n.volumes {
+		cat := n.duckLakeCatalogForQuery(vol)
+		if db != nil && !tieredCatalogAttached(db, cat) {
+			if base != "" && cat != base && !baseClaimed && tieredCatalogAttached(db, base) {
+				baseClaimed = true
+				cat = base
+			} else {
+				continue
+			}
+		}
+		out = append(out, resolvedVolume{info: vol, cat: cat})
+	}
+	return out
+}
+
+func tieredCatalogAttached(db *sql.DB, name string) bool {
+	if db == nil || name == "" {
+		return false
+	}
+	q := fmt.Sprintf(
+		`SELECT COUNT(*) FROM information_schema.schemata WHERE catalog_name = '%s'`,
+		tieredSQLIdentLiteral(name),
+	)
 	var count int
 	if err := db.QueryRow(q).Scan(&count); err != nil {
 		return false
@@ -1487,28 +1678,100 @@ func tieredTableExists(db *sql.DB, lakeName, tableName string) bool {
 	return count > 0
 }
 
-// tryBuildVolumeUnionSQL rewrites a query referencing <baseLake>.main.<table>
-// so it reads from every configured volume: the table reference is replaced
-// in place with a derived table that UNION ALLs the per-volume catalogs,
-// aliased back to the table name so column references keep resolving.
+func isSQLIdentByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func isSQLIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func leadingSQLIdent(s string) (string, int) {
+	if s == "" || !isSQLIdentStart(s[0]) {
+		return "", 0
+	}
+	j := 1
+	for j < len(s) && isSQLIdentByte(s[j]) {
+		j++
+	}
+	return s[:j], j
+}
+
+// scanLakeTableRefs lists distinct base-catalog table references outside
+// string literals, in source order. Three-part names (catalog.main.table)
+// and two-part names (catalog.table) are both included.
+func scanLakeTableRefs(sql, base string) []lakeTableRef {
+	if base == "" {
+		return nil
+	}
+	prefix := base + "."
+	var refs []lakeTableRef
+	seen := map[string]bool{}
+	inStr := false
+	for i := 0; i < len(sql); {
+		if sql[i] == '\'' {
+			if inStr && i+1 < len(sql) && sql[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			inStr = !inStr
+			i++
+			continue
+		}
+		if inStr || i+len(prefix) > len(sql) || !strings.HasPrefix(sql[i:], prefix) || (i > 0 && isSQLIdentByte(sql[i-1])) {
+			i++
+			continue
+		}
+		rest := sql[i+len(prefix):]
+		ident, n := leadingSQLIdent(rest)
+		if n == 0 {
+			i++
+			continue
+		}
+		table := ident
+		main := false
+		consumed := n
+		if ident == "main" && n < len(rest) && rest[n] == '.' {
+			if t2, n2 := leadingSQLIdent(rest[n+1:]); n2 > 0 {
+				table = t2
+				main = true
+				consumed = n + 1 + n2
+			}
+		}
+		if table != "" && table != "main" {
+			key := table
+			if main {
+				key = "main." + table
+			}
+			if !seen[key] {
+				seen[key] = true
+				refs = append(refs, lakeTableRef{name: table, main: main})
+			}
+		}
+		i += len(prefix) + consumed
+	}
+	return refs
+}
+
+// tryBuildVolumeUnionSQL rewrites every <baseLake>.main.<table> and
+// <baseLake>.<table> reference so each reads from every configured volume.
+// The reference is replaced in place with a derived table that UNION ALLs
+// the per-volume catalogs, aliased back to the table name so column
+// references keep resolving.
 //
 // Unlike unioning whole queries, this substitution preserves the statement
 // shape: the result still starts with SELECT/WITH (passes the read-only SQL
 // validators), works inside CTEs, and keeps aggregate/GROUP BY/ORDER BY
 // semantics correct because they run once over the combined rows.
 //
-// Volumes where the table is missing in the target DuckDB instance are
-// skipped so a cold lake without a given hep_proto_* table does not break
-// the whole query.
+// Every table in the statement is rewritten. Leaving a later
+// homer_lake.main.<table> in place makes the tiered DuckDB raise
+// Catalog "homer_lake" does not exist on each poll (sipcapture/homer#1081).
+// A table missing from every volume aborts the rewrite, so the statement is
+// not sent with a leftover base-catalog name. A volume that lacks one table
+// is skipped when another volume still has it.
 func (n *Node) tryBuildVolumeUnionSQL(sql string) (string, bool) {
-	if len(n.volumes) <= 1 {
-		return "", false
-	}
-
-	baseLakeName := n.config.DuckLake.LakeName
-	tablePattern := baseLakeName + ".main."
-	tableStart := strings.Index(sql, tablePattern)
-	if tableStart == -1 {
+	if len(n.volumes) <= 1 || n.config == nil {
 		return "", false
 	}
 
@@ -1517,44 +1780,85 @@ func (n *Node) tryBuildVolumeUnionSQL(sql string) (string, bool) {
 		return "", false
 	}
 
-	tableEnd := tableStart + len(tablePattern)
-	for tableEnd < len(sql) {
-		ch := sql[tableEnd]
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == ',' || ch == ')' || ch == ';' {
-			break
-		}
-		tableEnd++
+	baseLakeName := n.config.DuckLake.LakeName
+	refs := scanLakeTableRefs(sql, baseLakeName)
+	if len(refs) == 0 {
+		return "", false
 	}
-
-	tableFQN := sql[tableStart:tableEnd]
-	tableName := tableFQN[len(tablePattern):]
+	// Longer names first so hep_proto_1_call is not rewritten inside
+	// hep_proto_1_call_extra.
+	sort.SliceStable(refs, func(i, j int) bool {
+		return len(refs[i].fqn(baseLakeName)) > len(refs[j].fqn(baseLakeName))
+	})
 
 	// When the query already carries storage_* labels (a node-side rewrite ran
 	// before us), skip adding them in the branches to avoid duplicate columns.
 	addStorageCols := !strings.Contains(strings.ToLower(sql), "storage_lake")
-
 	presenceDB := n.duckDBForTieredTablePresence()
-	var branches []string
-	for _, vol := range n.volumes {
-		cat := n.duckLakeCatalogForQuery(vol)
-		if presenceDB != nil && !tieredTableExists(presenceDB, cat, tableName) {
-			continue
-		}
-		branch := "SELECT *"
-		if addStorageCols {
-			branch += fmt.Sprintf(", %s AS storage_lake, %s AS storage_volume",
-				sqlStringLiteral(cat), sqlStringLiteral(vol.Name))
-		}
-		branch += " FROM " + cat + ".main." + tableName
-		branches = append(branches, branch)
-	}
-
-	if len(branches) == 0 {
+	vols := n.resolveVolumeCatalogs(presenceDB)
+	if len(vols) == 0 {
 		return "", false
 	}
 
-	derived := "(" + strings.Join(branches, " UNION ALL ") + ")"
-	return replaceTableWithDerived(sql, tableFQN, derived, tableName), true
+	for _, ref := range refs {
+		var branches []string
+		for _, vol := range vols {
+			if presenceDB != nil && !tieredTableExists(presenceDB, vol.cat, ref.name) {
+				continue
+			}
+			branch := "SELECT *"
+			if addStorageCols {
+				branch += fmt.Sprintf(", %s AS storage_lake, %s AS storage_volume",
+					sqlStringLiteral(vol.cat), sqlStringLiteral(vol.info.Name))
+			}
+			branch += " FROM " + ref.qualified(vol.cat)
+			branches = append(branches, branch)
+		}
+		// No volume has this table. Rewriting the others would leave this
+		// homer_lake reference in the statement and the tiered query would
+		// fail on every poll.
+		if len(branches) == 0 {
+			return "", false
+		}
+		derived := "(" + strings.Join(branches, " UNION ALL ") + ")"
+		sql = replaceTableWithDerived(sql, ref.fqn(baseLakeName), derived, ref.name)
+	}
+	return sql, true
+}
+
+// warnColdTieredQuery logs a cold-tiered failure once per distinct message.
+// The same binder error on every API poll stays quiet until a cold query
+// succeeds or the error text changes (sipcapture/homer#1081).
+func (n *Node) warnColdTieredQuery(err error) {
+	if n == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	n.coldTierWarnMu.Lock()
+	if n.coldTierWarn == msg {
+		n.coldTierWarnMu.Unlock()
+		return
+	}
+	n.coldTierWarn = msg
+	n.coldTierWarnMu.Unlock()
+
+	n.mu.RLock()
+	volumes := len(n.volumes)
+	tieredSet := n.tieredQueryDB != nil
+	sharedSet := n.sharedDB != nil
+	n.mu.RUnlock()
+	logger.Warn("Node: cold tiered query failed; further identical failures will not be logged until a cold query succeeds",
+		"error", err,
+		"volumes", volumes, "tieredDB_set", tieredSet, "sharedDB_set", sharedSet)
+}
+
+func (n *Node) noteColdTieredQueryOK() {
+	if n == nil {
+		return
+	}
+	n.coldTierWarnMu.Lock()
+	n.coldTierWarn = ""
+	n.coldTierWarnMu.Unlock()
 }
 
 // sqlKeywordsAfterTableRef are keywords that may legally follow a table
@@ -1601,21 +1905,56 @@ func sqlHasExplicitAliasAfter(rest string) bool {
 	return !(known && isClauseKeyword)
 }
 
+// indexOutsideString returns the next ident that is not inside a SQL string
+// and is not a prefix of a longer identifier.
+func indexOutsideString(sql, ident string) int {
+	if ident == "" {
+		return -1
+	}
+	inStr := false
+	for i := 0; i < len(sql); {
+		if sql[i] == '\'' {
+			if inStr && i+1 < len(sql) && sql[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			inStr = !inStr
+			i++
+			continue
+		}
+		if !inStr && strings.HasPrefix(sql[i:], ident) && (i == 0 || !isSQLIdentByte(sql[i-1])) {
+			end := i + len(ident)
+			if end >= len(sql) || !isSQLIdentByte(sql[end]) {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
+}
+
 // replaceTableWithDerived substitutes every occurrence of tableFQN with the
 // derived-table expression, appending "AS <alias>" only where the original
-// query does not already alias the table reference.
+// query does not already alias the table reference. Matches inside string
+// literals are left alone.
 func replaceTableWithDerived(sql, tableFQN, derived, alias string) string {
 	var b strings.Builder
 	rest := sql
 	for {
-		idx := strings.Index(rest, tableFQN)
+		idx := indexOutsideString(rest, tableFQN)
 		if idx == -1 {
 			b.WriteString(rest)
 			return b.String()
 		}
 		b.WriteString(rest[:idx])
-		b.WriteString(derived)
 		rest = rest[idx+len(tableFQN):]
+		// homer_lake.main.t.col is a column of t. The union needs an alias
+		// inside the parentheses so .col still binds: ((union) AS t).col.
+		if len(rest) > 0 && rest[0] == '.' {
+			b.WriteString("(" + derived + " AS " + alias + ")")
+			continue
+		}
+		b.WriteString(derived)
 		if !sqlHasExplicitAliasAfter(rest) {
 			b.WriteString(" AS " + alias)
 		}
@@ -1697,7 +2036,27 @@ func (n *Node) handleVacuum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if n.db == nil {
+	// Duration only. The value is rendered as integer seconds inside the CALL,
+	// so a quote or semicolon cannot start another statement (GHSA-q7c2-m23h-43g9).
+	expireOlderThan, expireSeconds, err := parseExpireOlderThan(r.URL.Query().Get("expire_older_than"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	// Prevent reconnect from closing this handle, without holding the query
+	// mutex during potentially long object-storage maintenance.
+	n.refreshMu.Lock()
+	defer n.refreshMu.Unlock()
+	n.mu.RLock()
+	rawDB := n.db
+	volumes := append([]VolumeInfo(nil), n.volumes...)
+	stateless := n.config != nil && n.config.DuckLake.Stateless
+	n.mu.RUnlock()
+	if rawDB == nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"success": false,
 			"error":   "database not initialized",
@@ -1705,75 +2064,67 @@ func (n *Node) handleVacuum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get optional parameters
-	expireOlderThan := r.URL.Query().Get("expire_older_than") // e.g., "1 hour", "1 day"
-	if expireOlderThan == "" {
-		expireOlderThan = "1 hour" // default: expire snapshots older than 1 hour
+	paths := make([]string, 0, len(volumes))
+	for _, vol := range volumes {
+		if vol.CatalogType == ducklake.CatalogPostgres || ducklake.IsPostgresCatalogPath(vol.CatalogPath) {
+			paths = append(paths, vol.CatalogPath)
+		}
 	}
-
+	lease, acquired, lockErr := ducklake.AcquireMaintenance(r.Context(), stateless, ducklake.CatalogPostgres, paths...)
+	if lockErr != nil || !acquired {
+		status := http.StatusConflict
+		message := "catalog maintenance is already running"
+		if lockErr != nil {
+			status = http.StatusServiceUnavailable
+			message = lockErr.Error()
+		}
+		writeJSON(w, status, map[string]interface{}{"success": false, "error": message})
+		return
+	}
+	defer lease.Release()
+	db := maintenancelock.DB{Raw: rawDB, Lease: lease}
 	var allResults []map[string]interface{}
 	start := time.Now()
-
-	// Run maintenance on all volumes
-	for _, vol := range n.volumes {
-		volResults := n.vacuumVolume(vol.LakeName, expireOlderThan)
-		allResults = append(allResults, map[string]interface{}{
-			"volume":  vol.Name,
-			"lake":    vol.LakeName,
-			"results": volResults,
-		})
+	success := true
+	for _, vol := range volumes {
+		if err := lease.Check(); err != nil {
+			success = false
+			break
+		}
+		results := n.vacuumVolumeSQL(db, vol.LakeName, expireSeconds)
+		for _, step := range results {
+			if _, failed := step["error"]; failed {
+				success = false
+			}
+		}
+		allResults = append(allResults, map[string]interface{}{"volume": vol.Name, "lake": vol.LakeName, "results": results})
 	}
-
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success":           true,
-		"volumes_count":     len(n.volumes),
-		"expire_older_than": expireOlderThan,
-		"duration_ms":       time.Since(start).Milliseconds(),
-		"results":           allResults,
+		"success": success, "volumes_count": len(volumes), "expire_older_than": expireOlderThan, "duration_ms": time.Since(start).Milliseconds(), "results": allResults,
 	})
 }
 
-// vacuumVolume runs maintenance on a single volume
-func (n *Node) vacuumVolume(lakeName, expireOlderThan string) []map[string]interface{} {
-	var results []map[string]interface{}
-
-	// 1. Expire old snapshots
-	expireSQL := fmt.Sprintf("CALL ducklake_expire_snapshots('%s', older_than => INTERVAL '%s')", lakeName, expireOlderThan)
-	if _, err := n.db.Exec(expireSQL); err != nil {
-		slog.Warn("ducklake_expire_snapshots failed", "lake", lakeName, "error", err)
-		results = append(results, map[string]interface{}{"step": "expire_snapshots", "error": err.Error()})
-	} else {
-		results = append(results, map[string]interface{}{"step": "expire_snapshots", "status": "ok"})
+// vacuumVolumeSQL runs maintenance through a caller-owned guarded handle.
+func (n *Node) vacuumVolumeSQL(db maintenancelock.SQL, lakeName string, expireSeconds int64) []map[string]interface{} {
+	steps := []struct{ name, query string }{
+		{"expire_snapshots", expireSnapshotsSQL(lakeName, expireSeconds)},
+		{"merge_adjacent_files", fmt.Sprintf("CALL ducklake_merge_adjacent_files('%s')", lakeName)},
+		{"cleanup_old_files", fmt.Sprintf("CALL ducklake_cleanup_old_files('%s', cleanup_all => true)", lakeName)},
+		{"delete_orphaned_files", fmt.Sprintf("CALL ducklake_delete_orphaned_files('%s', cleanup_all => true)", lakeName)},
+	}
+	results := make([]map[string]interface{}, 0, len(steps)+1)
+	for _, step := range steps {
+		result := map[string]interface{}{"step": step.name}
+		if _, err := db.Exec(step.query); err != nil {
+			slog.Warn("ducklake_"+step.name+" failed", "lake", lakeName, "error", err)
+			result["error"] = err.Error()
+		} else {
+			result["status"] = "ok"
+		}
+		results = append(results, result)
 	}
 
-	// 2. Merge adjacent small files
-	mergeSQL := fmt.Sprintf("CALL ducklake_merge_adjacent_files('%s')", lakeName)
-	if _, err := n.db.Exec(mergeSQL); err != nil {
-		slog.Warn("ducklake_merge_adjacent_files failed", "lake", lakeName, "error", err)
-		results = append(results, map[string]interface{}{"step": "merge_adjacent_files", "error": err.Error()})
-	} else {
-		results = append(results, map[string]interface{}{"step": "merge_adjacent_files", "status": "ok"})
-	}
-
-	// 3. Cleanup old files
-	cleanupSQL := fmt.Sprintf("CALL ducklake_cleanup_old_files('%s', cleanup_all => true)", lakeName)
-	if _, err := n.db.Exec(cleanupSQL); err != nil {
-		slog.Warn("ducklake_cleanup_old_files failed", "lake", lakeName, "error", err)
-		results = append(results, map[string]interface{}{"step": "cleanup_old_files", "error": err.Error()})
-	} else {
-		results = append(results, map[string]interface{}{"step": "cleanup_old_files", "status": "ok"})
-	}
-
-	// 4. Delete orphaned files
-	orphanSQL := fmt.Sprintf("CALL ducklake_delete_orphaned_files('%s', cleanup_all => true)", lakeName)
-	if _, err := n.db.Exec(orphanSQL); err != nil {
-		slog.Warn("ducklake_delete_orphaned_files failed", "lake", lakeName, "error", err)
-		results = append(results, map[string]interface{}{"step": "delete_orphaned_files", "error": err.Error()})
-	} else {
-		results = append(results, map[string]interface{}{"step": "delete_orphaned_files", "status": "ok"})
-	}
-
-	// 5. Remove empty directories left after file deletion.
+	// Remove empty directories left after file deletion.
 	// Find the volume's data path from n.volumes.
 	for _, vol := range n.volumes {
 		if vol.LakeName == lakeName && vol.Path != "" {
@@ -1885,29 +2236,18 @@ func configureDuckLake(db *sql.DB, cfg *config.NodeConfig) ([]VolumeInfo, error)
 	// even during DuckLake bring-up. Same knobs as the writer side.
 	// When the operator hasn't set tuning, apply sensible defaults
 	// so DuckDB doesn't oversubscribe the host.
-	nodeThreads := cfg.DuckLake.Tuning.Threads
-	nodeMemLimit := cfg.DuckLake.Tuning.MemoryLimit
-	if nodeThreads == 0 {
-		nodeThreads = ducklake.AutoThreads()
-	}
-	if strings.TrimSpace(nodeMemLimit) == "" {
-		nodeMemLimit = "2GB"
-	}
 	// Same rationale as the writer: the node DB is in-memory, and in-memory
 	// DuckDB cannot spill to disk without an explicit temp_directory —
 	// long-range searches then die with Out of Memory at memory_limit.
-	nodeTempDir := cfg.DuckLake.Tuning.TempDirectory
-	if strings.TrimSpace(nodeTempDir) == "" {
-		nodeTempDir = ducklake.DefaultSpillDirectory(cfg.DuckLake.CatalogPath)
-	}
-	ducklake.ApplyDuckDBTuning(
+	ducklake.ApplyHomerDuckDBDefaults(
 		db,
-		nodeThreads,
-		nodeMemLimit,
-		nodeTempDir,
+		cfg.DuckLake.Tuning.Threads,
+		cfg.DuckLake.Tuning.MemoryLimit,
+		cfg.DuckLake.Tuning.TempDirectory,
+		config.NodeCatalogPath(cfg),
 		"node",
+		ducklake.CatalogType(config.NodeCatalogType(cfg)),
 	)
-	ducklake.ApplyDuckDBMemorySafety(db, "node")
 
 	// Install and load DuckLake extension
 	_, err := db.Exec("INSTALL ducklake; LOAD ducklake;")
@@ -1948,6 +2288,11 @@ func configureDuckLake(db *sql.DB, cfg *config.NodeConfig) ([]VolumeInfo, error)
 	if len(volumeConfigs) == 0 {
 		return nil, fmt.Errorf("no volumes configured in node.ducklake.volumes")
 	}
+	volumePaths := make([]string, 0, len(volumeConfigs))
+	for _, vol := range volumeConfigs {
+		volumePaths = append(volumePaths, vol.Path)
+	}
+	ducklake.ApplyExternalFileCachePolicy(db, cfg.DuckLake.Tuning.ExternalFileCache, volumePaths, "node")
 
 	var volumes []VolumeInfo
 	for _, vol := range volumeConfigs {
@@ -2036,37 +2381,34 @@ func attachVolume(db *sql.DB, baseLakeName string, vol config.VolumeConfig) (Vol
 		return VolumeInfo{}, fmt.Errorf("catalog_path is required for volume %s", vol.Name)
 	}
 
-	// Determine catalog type (from volume config or default to sqlite)
-	catalogType := vol.CatalogType
-	if catalogType == "" {
-		catalogType = "sqlite"
-	}
-	if _, err := ducklake.NormalizeSQLiteCatalog(ducklake.CatalogType(catalogType)); err != nil {
+	catalogType, err := ducklake.ResolveCatalogType(ducklake.CatalogType(vol.CatalogType), catalogPath)
+	if err != nil {
 		return VolumeInfo{}, fmt.Errorf("volume %s: %w", vol.Name, err)
 	}
-
-	// Enable WAL mode for SQLite catalog
-	if err := ducklake.EnableSQLiteWALMode(catalogPath); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to enable WAL mode for catalog %s: %v", catalogPath, err))
+	if catalogType == ducklake.CatalogSQLite {
+		if err := ducklake.EnableSQLiteWALMode(catalogPath); err != nil {
+			logger.Warn("Failed to enable catalog WAL", "error", err)
+		}
+	} else if _, err := db.Exec("LOAD postgres;"); err != nil {
+		return VolumeInfo{}, fmt.Errorf("load postgres extension (run --install-extensions): %w", err)
 	}
-
-	// Build attach statement (SQLite catalog only)
-	overrideOpt := ""
-	if vol.OverrideDataPath {
-		overrideOpt = ", OVERRIDE_DATA_PATH TRUE"
+	attachSQL, err := ducklake.CatalogAttachSQL(catalogType, catalogPath, lakeName, vol.Path, vol.OverrideDataPath)
+	if err != nil {
+		return VolumeInfo{}, err
 	}
-	attachSQL := fmt.Sprintf(
-		"ATTACH 'ducklake:sqlite:%s' AS %s (DATA_PATH '%s', AUTOMATIC_MIGRATION TRUE%s);",
-		catalogPath, lakeName, vol.Path, overrideOpt,
-	)
 	if _, err := db.Exec(attachSQL); err != nil {
-		return VolumeInfo{}, fmt.Errorf("failed to attach: %w", err)
+		return VolumeInfo{}, ducklake.CatalogError(catalogPath, "node attach", err)
 	}
+	// Node DuckDB instances are replaced on refresh but live until process
+	// exit, so the mark is never released.
+	_ = ducklake.MarkCatalogAttached(catalogPath, catalogType)
 
 	return VolumeInfo{
-		Name:     vol.Name,
-		LakeName: lakeName,
-		Path:     vol.Path,
+		Name:        vol.Name,
+		LakeName:    lakeName,
+		Path:        vol.Path,
+		CatalogPath: catalogPath,
+		CatalogType: catalogType,
 	}, nil
 }
 

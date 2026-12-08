@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake/mover"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
@@ -66,6 +67,7 @@ type Volume struct {
 
 // TieredStorageConfig holds configuration for tiered storage
 type TieredStorageConfig struct {
+	Stateless          bool // Inherited from the top-level setting; enables replica coordination.
 	Enable             bool
 	Volumes            []Volume
 	TTLMoveIntervalSec int
@@ -80,6 +82,17 @@ type TieredStorageConfig struct {
 
 	// CatalogLocker serializes hot-catalog writes with the writer flush path.
 	CatalogLocker CatalogLocker
+
+	// DuckDB engine tuning for this instance. The tiering manager opens its
+	// own in-memory DuckDB (it does not share the writer connection), so
+	// these must be applied here or INSERT…SELECT stages parquet under
+	// cwd/.tmp (sipcapture/homer#1020). Empty / zero = Homer defaults
+	// (see ApplyHomerDuckDBDefaults).
+	TuningThreads       int
+	TuningMemoryLimit   string
+	TuningTempDirectory string
+	// TuningExternalFileCache: nil = off, see ApplyWritePathExternalFileCache.
+	TuningExternalFileCache *bool
 }
 
 // TieredStorageManager manages multiple storage volumes with automatic tiering
@@ -96,6 +109,15 @@ type TieredStorageManager struct {
 
 	// Primary volume for writes (lowest priority number)
 	primaryVolume *Volume
+
+	// maint is a separate DuckDB instance for object-store file cleanup, so
+	// long per-object sweeps never hold the single db connection that also
+	// serves Node hot+cold reads (sipcapture/homer#1037).
+	maint maintenanceDB
+
+	// fileCleanupExec runs cleanup_old_files / delete_orphaned_files;
+	// nil means execWithRetry.
+	fileCleanupExec func(db *sql.DB, locker CatalogLocker, stmt string) error
 }
 
 // NewTieredStorageManager creates a new tiered storage manager
@@ -104,7 +126,7 @@ func NewTieredStorageManager(config TieredStorageConfig) (*TieredStorageManager,
 		return nil, fmt.Errorf("at least one volume is required")
 	}
 
-	ct, err := NormalizeSQLiteCatalog(config.CatalogType)
+	ct, err := ResolveCatalogType(config.CatalogType, config.CatalogPath)
 	if err != nil {
 		return nil, err
 	}
@@ -131,27 +153,50 @@ func NewTieredStorageManager(config TieredStorageConfig) (*TieredStorageManager,
 	return tsm, nil
 }
 
+// applyDuckDBTuning pins spill/memory on this instance. The manager opens its
+// own in-memory DuckDB (not the writer). Without temp_directory DuckDB creates
+// ".tmp" in cwd; the official image WORKDIR was "/" and uid 1000 cannot mkdir
+// there (sipcapture/homer#1020).
+func (tsm *TieredStorageManager) applyDuckDBTuning() {
+	if tsm == nil || tsm.db == nil {
+		return
+	}
+	ApplyHomerDuckDBDefaults(tsm.db, tsm.config.TuningThreads, tsm.config.TuningMemoryLimit,
+		tsm.config.TuningTempDirectory, tsm.config.CatalogPath, "tiering", tsm.config.CatalogType)
+	ApplyWritePathExternalFileCache(tsm.db, tsm.config.TuningExternalFileCache, "tiering")
+}
+
+func (tsm *TieredStorageManager) volumePaths() []string {
+	paths := make([]string, 0, len(tsm.config.Volumes))
+	for _, v := range tsm.config.Volumes {
+		paths = append(paths, v.Path)
+	}
+	return paths
+}
+
 // Start initializes all volumes and starts the tiering service
-func (tsm *TieredStorageManager) Start() error {
+func (tsm *TieredStorageManager) Start() (startErr error) {
 	// Open shared DuckDB connection
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return fmt.Errorf("failed to open DuckDB: %w", err)
 	}
 	tsm.db = db
+	defer func() {
+		if startErr != nil {
+			_ = db.Close()
+			tsm.db = nil
+		}
+	}()
 	// One connection so S3 secrets/SET from attachVolume stay on every Exec
 	// (pool growth would otherwise yield connections without credentials).
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	// Load DuckLake extension
-	if _, err := db.Exec("LOAD ducklake;"); err != nil {
-		return fmt.Errorf("failed to load ducklake extension: %w", err)
-	}
+	tsm.applyDuckDBTuning()
 
-	// Load SQLite extension for the DuckLake catalog file
-	if _, err := db.Exec("LOAD sqlite;"); err != nil {
-		return fmt.Errorf("failed to load sqlite extension: %w", err)
+	if err := loadLakeExtensions(db, tsm.config.CatalogType); err != nil {
+		return err
 	}
 
 	// Load the AWS extension so S3 secrets can use PROVIDER credential_chain
@@ -178,7 +223,7 @@ func (tsm *TieredStorageManager) Start() error {
 	}
 
 	// Enable WAL on the hot catalog to reduce SQLite lock contention with the writer.
-	if tsm.primaryVolume != nil && tsm.primaryVolume.CatalogPath != "" {
+	if tsm.config.CatalogType == CatalogSQLite && tsm.primaryVolume != nil && tsm.primaryVolume.CatalogPath != "" {
 		if err := EnableSQLiteWALMode(tsm.primaryVolume.CatalogPath); err != nil {
 			logger.Warn("TieredStorageManager: failed to enable WAL on hot catalog",
 				"path", tsm.primaryVolume.CatalogPath,
@@ -234,10 +279,14 @@ func s3SecretSQLForVolume(vol *Volume, replace bool) string {
 }
 
 func (tsm *TieredStorageManager) createVolumeS3Secret(vol *Volume, replace bool) error {
+	return createVolumeS3SecretOn(tsm.db, vol, replace)
+}
+
+func createVolumeS3SecretOn(db *sql.DB, vol *Volume, replace bool) error {
 	secretName := s3SecretName(vol.Name)
 	if !replace {
 		dropSecret := fmt.Sprintf("DROP SECRET IF EXISTS %s;", secretName)
-		if _, err := tsm.db.Exec(dropSecret); err != nil {
+		if _, err := db.Exec(dropSecret); err != nil {
 			logger.Warn("TieredStorageManager: Failed to drop existing secret", "secret", secretName, "error", err)
 		}
 	}
@@ -254,7 +303,7 @@ func (tsm *TieredStorageManager) createVolumeS3Secret(vol *Volume, replace bool)
 			"use_ssl", vol.S3UseSSL)
 	}
 
-	if _, err := tsm.db.Exec(createSecret); err != nil {
+	if _, err := db.Exec(createSecret); err != nil {
 		return fmt.Errorf("failed to create S3 secret for volume %s (DuckDB error omitted to avoid leaking credentials)", vol.Name)
 	}
 	return nil
@@ -370,7 +419,15 @@ func (tsm *TieredStorageManager) attachVolume(vol *Volume) error {
 	catalogPath := tsm.config.CatalogPath
 
 	// For hot volume (priority 0), check if legacy catalog exists for migration
-	if vol.Priority == 0 && len(tsm.volumes) > 1 {
+	if tsm.config.CatalogType == CatalogPostgres {
+		if vol.Priority != 0 && len(tsm.volumes) > 1 {
+			var err error
+			catalogPath, err = suffixedPostgresCatalog(catalogPath, vol.Name)
+			if err != nil {
+				return err
+			}
+		}
+	} else if vol.Priority == 0 && len(tsm.volumes) > 1 {
 		legacyPath := catalogPath // e.g., /data/homer/homer_catalog.sqlite
 		if fileExists(legacyPath) {
 			// Use legacy catalog for hot volume (migration mode)
@@ -386,19 +443,15 @@ func (tsm *TieredStorageManager) attachVolume(vol *Volume) error {
 		catalogPath = strings.TrimSuffix(catalogPath, ".sqlite") + "_" + vol.Name + ".sqlite"
 	}
 
-	// Build attach statement (SQLite catalog only)
-	overrideOpt := ""
-	if vol.OverrideDataPath {
-		overrideOpt = ", OVERRIDE_DATA_PATH TRUE"
+	attachSQL, err := volumeAttachSQL(tsm.config.CatalogType, vol, catalogPath)
+	if err != nil {
+		return err
 	}
-	attachSQL := fmt.Sprintf(
-		"ATTACH 'ducklake:sqlite:%s' AS %s (DATA_PATH '%s', AUTOMATIC_MIGRATION TRUE%s);",
-		catalogPath, vol.LakeName, vol.Path, overrideOpt,
-	)
-
 	if _, err := tsm.db.Exec(attachSQL); err != nil {
-		return fmt.Errorf("failed to attach DuckLake for volume %s: %w", vol.Name, err)
+		return CatalogError(catalogPath, "attach volume "+vol.Name, err)
 	}
+	// Tiered DuckDB instances live until process exit; the mark is never released.
+	_ = MarkCatalogAttached(catalogPath, tsm.config.CatalogType)
 
 	vol.CatalogPath = catalogPath
 
@@ -409,6 +462,11 @@ func (tsm *TieredStorageManager) attachVolume(vol *Volume) error {
 		"path", vol.Path)
 
 	return nil
+}
+
+// volumeAttachSQL supports both SQLite paths and PostgreSQL DSNs.
+func volumeAttachSQL(ct CatalogType, vol *Volume, catalogPath string) (string, error) {
+	return CatalogAttachSQL(ct, catalogPath, vol.LakeName, vol.Path, vol.OverrideDataPath)
 }
 
 // GetDB returns the shared database connection
@@ -495,6 +553,46 @@ func (tsm *TieredStorageManager) QueryAllVolumes(tableName, whereClause string, 
 	return allResults, nil
 }
 
+// partitionMoveAction is the next step MovePartition should take after counting
+// source and destination rows. The source is never deleted unless the destination
+// is empty (copy, then delete) or the destination row count matches the source
+// (delete-only retry after a previous successful copy).
+type partitionMoveAction int
+
+const (
+	partitionMoveNone partitionMoveAction = iota
+	partitionMoveCopy
+	partitionMoveDeleteSourceOnly
+	// partitionMoveReplaceDest deletes the destination partition and copies
+	// again. A non-zero destination whose row count differs from the source is
+	// an incomplete or duplicated prior copy (sipcapture/homer#1025, #1080).
+	// The source stays until a later attempt sees equal counts (#866).
+	partitionMoveReplaceDest
+)
+
+// partitionMovePlan decides how MovePartition should proceed.
+//
+// Delete-only retry is only safe when dstCount == srcCount (#866). Any other
+// non-empty destination is discarded and copied again so a failed attempt
+// cannot stick forever (#1080).
+func partitionMovePlan(srcCount, dstCount int64) (partitionMoveAction, error) {
+	if srcCount < 0 || dstCount < 0 {
+		return partitionMoveNone, fmt.Errorf(
+			"invalid partition row counts: source_rows=%d destination_rows=%d",
+			srcCount, dstCount)
+	}
+	if srcCount == 0 {
+		return partitionMoveNone, nil
+	}
+	if dstCount == 0 {
+		return partitionMoveCopy, nil
+	}
+	if dstCount == srcCount {
+		return partitionMoveDeleteSourceOnly, nil
+	}
+	return partitionMoveReplaceDest, nil
+}
+
 // MovePartition moves a partition (date) from source to destination volume.
 // DuckDB does not support transactions across multiple attached databases, so
 // INSERT and DELETE run as separate operations with idempotency on the destination.
@@ -503,6 +601,13 @@ func (tsm *TieredStorageManager) QueryAllVolumes(tableName, whereClause string, 
 // parquet files outside DuckDB so a large S3 copy does not hold the writer
 // catalog lock (sipcapture/homer#969). Native falls back to INSERT…SELECT.
 func (tsm *TieredStorageManager) MovePartition(tableName string, date string, srcVol, dstVol *Volume) error {
+	lease, err := tsm.acquireMaintenance(srcVol.CatalogPath, dstVol.CatalogPath)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	db := maintenancelock.DB{Raw: tsm.db, Lease: lease}
+
 	srcTable := fmt.Sprintf("%s.main.%s", srcVol.LakeName, tableName)
 	dstTable := fmt.Sprintf("%s.main.%s", dstVol.LakeName, tableName)
 
@@ -522,12 +627,12 @@ func (tsm *TieredStorageManager) MovePartition(tableName string, date string, sr
 
 	hotLocker := tsm.hotCatalogLocker(srcVol)
 
-	srcCount, err := tsm.partitionRowCount(srcTable, date)
+	srcCount, err := partitionRowCountSQL(db, srcTable, date)
 	if err != nil {
 		return fmt.Errorf("failed to count source partition rows: %w", err)
 	}
 
-	dstCount, err := tsm.partitionRowCount(dstTable, date)
+	dstCount, err := partitionRowCountSQL(db, dstTable, date)
 	if err != nil {
 		return fmt.Errorf("failed to count destination partition rows: %w", err)
 	}
@@ -543,20 +648,27 @@ func (tsm *TieredStorageManager) MovePartition(tableName string, date string, sr
 		return nil
 	}
 
-	if dstCount > 0 {
-		if dstCount != srcCount {
-			logger.Warn("TieredStorageManager: Destination row count differs from source; delete-only retry",
-				"table", tableName,
-				"date", date,
-				"source_rows", srcCount,
-				"destination_rows", dstCount)
-		} else {
-			logger.Info("TieredStorageManager: Destination already has partition; retrying source delete only",
-				"table", tableName,
-				"date", date,
-				"rows", dstCount)
+	action, err := partitionMovePlan(srcCount, dstCount)
+	if err != nil {
+		logger.Error("TieredStorageManager: refusing partition move",
+			"table", tableName,
+			"date", date,
+			"source_rows", srcCount,
+			"destination_rows", dstCount,
+			"error", err)
+		return err
+	}
+	switch action {
+	case partitionMoveDeleteSourceOnly:
+		logger.Info("TieredStorageManager: Destination already has partition; retrying source delete only",
+			"table", tableName,
+			"date", date,
+			"rows", dstCount)
+		return tsm.deleteSourcePartition(db, srcTable, date, tableName, srcCount, dstCount, hotLocker)
+	case partitionMoveReplaceDest:
+		if err := tsm.discardIncompleteDestination(db, dstTable, date, tableName, dstVol, srcCount, dstCount); err != nil {
+			return err
 		}
-		return tsm.deleteSourcePartition(srcTable, date, tableName, srcCount, dstCount, hotLocker)
 	}
 
 	if tsm.useNativeMove(srcVol, dstVol) {
@@ -573,7 +685,7 @@ func (tsm *TieredStorageManager) MovePartition(tableName string, date string, sr
 			"reason", err)
 	}
 
-	return tsm.movePartitionDuckDB(srcTable, dstTable, tableName, date, srcCount, hotLocker)
+	return tsm.movePartitionDuckDB(db, srcTable, dstTable, tableName, date, srcCount, hotLocker)
 }
 
 func (tsm *TieredStorageManager) MoveEngine() string {
@@ -591,6 +703,9 @@ func (tsm *TieredStorageManager) moveEngine() string {
 }
 
 func (tsm *TieredStorageManager) useNativeMove(srcVol, dstVol *Volume) bool {
+	if tsm.config.CatalogType == CatalogPostgres {
+		return false
+	}
 	if tsm.moveEngine() != "native" {
 		return false
 	}
@@ -669,13 +784,13 @@ func (tsm *TieredStorageManager) movePartitionNative(tableName, date string, src
 	return nil
 }
 
-func (tsm *TieredStorageManager) movePartitionDuckDB(srcTable, dstTable, tableName, date string, srcCount int64, hotLocker CatalogLocker) error {
+func (tsm *TieredStorageManager) movePartitionDuckDB(db maintenancelock.DB, srcTable, dstTable, tableName, date string, srcCount int64, hotLocker CatalogLocker) error {
 	insertSQL := fmt.Sprintf(
 		"INSERT INTO %s SELECT * FROM %s WHERE date = ?",
 		dstTable, srcTable,
 	)
 	if _, err := execWithRetry(
-		tsm.db,
+		db,
 		tieringMaxRetries,
 		tieringBaseBackoff,
 		hotLocker,
@@ -684,13 +799,44 @@ func (tsm *TieredStorageManager) movePartitionDuckDB(srcTable, dstTable, tableNa
 	); err != nil {
 		return fmt.Errorf("failed to insert into destination: %w", err)
 	}
-	return tsm.deleteSourcePartition(srcTable, date, tableName, srcCount, 0, hotLocker)
+	return tsm.deleteSourcePartition(db, srcTable, date, tableName, srcCount, 0, hotLocker)
 }
 
-func (tsm *TieredStorageManager) deleteSourcePartition(srcTable, date, tableName string, srcCount, dstCount int64, hotLocker CatalogLocker) error {
+// discardIncompleteDestination removes one date partition from the destination
+// so the following copy starts from an empty partition. The source is not
+// touched (sipcapture/homer#1080).
+func (tsm *TieredStorageManager) discardIncompleteDestination(db maintenancelock.DB, dstTable, date, tableName string, dstVol *Volume, srcCount, dstCount int64) error {
+	volumeName := ""
+	var locker CatalogLocker
+	if dstVol != nil {
+		volumeName = dstVol.Name
+		locker = tsm.hotCatalogLocker(dstVol)
+	}
+	logger.Warn("TieredStorageManager: discarding incomplete destination partition before retry",
+		"table", tableName,
+		"date", date,
+		"volume", volumeName,
+		"source_rows", srcCount,
+		"destination_rows", dstCount)
+
+	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE date = ?", dstTable)
+	if _, err := execWithRetry(
+		db,
+		tieringMaxRetries,
+		tieringBaseBackoff,
+		locker,
+		deleteSQL,
+		date,
+	); err != nil {
+		return fmt.Errorf("failed to discard incomplete destination partition: %w", err)
+	}
+	return nil
+}
+
+func (tsm *TieredStorageManager) deleteSourcePartition(db maintenancelock.DB, srcTable, date, tableName string, srcCount, dstCount int64, hotLocker CatalogLocker) error {
 	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE date = ?", srcTable)
 	if _, err := execWithRetry(
-		tsm.db,
+		db,
 		tieringMaxRetries,
 		tieringBaseBackoff,
 		hotLocker,
@@ -720,9 +866,16 @@ func (tsm *TieredStorageManager) deleteSourcePartition(srcTable, date, tableName
 // DeletePartition permanently removes a date partition from the given volume.
 // Used to enforce max_data_age_days on the final storage-policy volume (no next tier).
 func (tsm *TieredStorageManager) DeletePartition(tableName string, date string, vol *Volume) error {
+	lease, err := tsm.acquireMaintenance(vol.CatalogPath)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	db := maintenancelock.DB{Raw: tsm.db, Lease: lease}
+
 	tableFQN := fmt.Sprintf("%s.main.%s", vol.LakeName, tableName)
 
-	count, err := tsm.partitionRowCount(tableFQN, date)
+	count, err := partitionRowCountSQL(db, tableFQN, date)
 	if err != nil {
 		return fmt.Errorf("failed to count partition rows: %w", err)
 	}
@@ -742,7 +895,7 @@ func (tsm *TieredStorageManager) DeletePartition(tableName string, date string, 
 
 	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE date = ?", tableFQN)
 	if _, err := execWithRetry(
-		tsm.db,
+		db,
 		tieringMaxRetries,
 		tieringBaseBackoff,
 		tsm.hotCatalogLocker(vol),
@@ -783,7 +936,19 @@ func volumeMaintenanceSQL(lakeName string, snapshotOlderThanSec int) []string {
 // obsolete in the DuckLake catalog while the objects stay on disk/S3
 // (issue #882 follow-up: cold physical space was never reclaimed because
 // the writer CompactionService only maintains the writer lake).
-func (tsm *TieredStorageManager) RunVolumeMaintenance(vol *Volume, snapshotOlderThanSec int) error {
+func (tsm *TieredStorageManager) RunVolumeMaintenance(vol *Volume, snapshotOlderThanSec int) (retErr error) {
+	lease, err := tsm.acquireMaintenance(vol.CatalogPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := lease.Check(); err != nil {
+			retErr = err
+		}
+		lease.Release()
+	}()
+	guarded := maintenancelock.DB{Raw: tsm.db, Lease: lease}
+
 	if err := tsm.refreshCredentialChainSecret(vol); err != nil {
 		logger.Warn("TieredStorageManager: failed to refresh S3 secret before maintenance",
 			"volume", vol.Name, "error", err)
@@ -797,23 +962,56 @@ func (tsm *TieredStorageManager) RunVolumeMaintenance(vol *Volume, snapshotOlder
 		"snapshot_older_than_sec", snapshotOlderThanSec)
 
 	var firstErr error
-	for _, stmt := range volumeMaintenanceSQL(vol.LakeName, snapshotOlderThanSec) {
-		if _, err := execWithRetry(
-			tsm.db,
-			tieringMaxRetries,
-			tieringBaseBackoff,
-			locker,
-			stmt,
-		); err != nil {
-			logger.Warn("TieredStorageManager: Volume maintenance step failed",
-				"volume", vol.Name,
-				"lake", vol.LakeName,
-				"sql", stmt,
-				"error", err)
-			if firstErr == nil {
-				firstErr = err
-			}
+	record := func(step string, err error) {
+		if err == nil {
+			return
 		}
+		logger.Warn("TieredStorageManager: Volume maintenance step failed",
+			"volume", vol.Name,
+			"lake", vol.LakeName,
+			"sql", step,
+			"error", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	stmts := volumeMaintenanceSQL(vol.LakeName, snapshotOlderThanSec)
+	expireSQL, cleanupSQL, orphanSQL := stmts[0], stmts[1], stmts[2]
+	// expire_snapshots is catalog-only and stays on the tiering connection.
+	_, err = execWithRetry(guarded, tieringMaxRetries, tieringBaseBackoff, locker, expireSQL)
+	if lease.Check() != nil {
+		return lease.Context().Err()
+	}
+	record(expireSQL, err)
+
+	// cleanup_old_files / delete_orphaned_files open every az:// object through
+	// duckdb-azure, which rebuilds the managed-identity credential per file and
+	// trips IMDS 429 (sipcapture/homer#1023). Native SDK cleanup reuses one token cache.
+	switch {
+	case usesAzureNativeFileCleanup(vol):
+		logger.Info("TieredStorageManager: Azure credential_chain file cleanup using native SDK",
+			"volume", vol.Name,
+			"lake", vol.LakeName,
+			"workaround", "sipcapture/homer#1023")
+		var err error
+		func() {
+			if locker != nil {
+				locker.CatalogLock()
+				defer locker.CatalogUnlock()
+			}
+			err = RunAzureNativeFileCleanup(lease.Context(), tsm.db, vol.LakeName, vol.Path, volumeAzureConfig(vol))
+		}()
+		record("azure native cleanup_old_files+delete_orphaned_files", err)
+	case usesDedicatedFileCleanupDB(vol):
+		db, err := tsm.fileCleanupDB(vol)
+		if err != nil {
+			record("open maintenance DuckDB for file cleanup", err)
+			break
+		}
+		tsm.runFileCleanup(maintenancelock.DB{Raw: db, Lease: lease}, vol, locker, cleanupSQL, orphanSQL, record)
+	default:
+		tsm.runFileCleanup(guarded, vol, locker, cleanupSQL, orphanSQL, record)
 	}
 
 	if firstErr == nil {
@@ -832,9 +1030,13 @@ func (tsm *TieredStorageManager) hotCatalogLocker(srcVol *Volume) CatalogLocker 
 }
 
 func (tsm *TieredStorageManager) partitionRowCount(tableFQN, date string) (int64, error) {
+	return partitionRowCountSQL(tsm.db, tableFQN, date)
+}
+
+func partitionRowCountSQL(db maintenancelock.SQL, tableFQN, date string) (int64, error) {
 	query := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE date = ?", tableFQN)
 	var count int64
-	if err := tsm.db.QueryRow(query, date).Scan(&count); err != nil {
+	if err := db.QueryRow(query, date).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -876,15 +1078,14 @@ func (tsm *TieredStorageManager) GetPartitionsOlderThan(vol *Volume, tableName s
 	return partitions, nil
 }
 
-// GetTableNames returns all table names in a volume
+// GetTableNames returns HEP and OTLP table names in a volume.
 func (tsm *TieredStorageManager) GetTableNames(vol *Volume) ([]string, error) {
 	query := `
 		SELECT table_name
 		FROM information_schema.tables
 		WHERE table_catalog = ?
 		  AND table_schema = 'main'
-		  AND table_name LIKE 'hep_proto_%'
-	`
+		  AND ` + ManagedLakeTablePredicate
 
 	rows, err := tsm.db.Query(query, vol.LakeName)
 	if err != nil {
@@ -970,6 +1171,7 @@ func (tsm *TieredStorageManager) Stop() error {
 	tsm.stopOnce.Do(func() {
 		close(tsm.stopChan)
 		tsm.wg.Wait()
+		tsm.maint.close()
 		if tsm.db != nil {
 			closeErr = tsm.db.Close()
 		}
@@ -1151,4 +1353,42 @@ func BuildAzureSecretSQL(secretName, accountName, accountKey, connectionString, 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// Tiering retries brief writer contention within the same cycle. Partial
+// multi-catalog acquisitions are released by AcquireMaintenance on each attempt.
+const tieringMaintenanceWait = 5 * time.Second
+
+func (tsm *TieredStorageManager) acquireMaintenance(paths ...string) (*maintenancelock.Lease, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), tieringMaintenanceWait)
+	defer cancel()
+	return tsm.acquireMaintenanceWithin(ctx, paths...)
+}
+
+func (tsm *TieredStorageManager) acquireMaintenanceWithin(ctx context.Context, paths ...string) (*maintenancelock.Lease, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("catalog maintenance is already running; timed out waiting: %w", err)
+		}
+		// Use the deadline for acquisition, but not for the returned lease's lifetime.
+		// A successful lease must survive until the maintenance operation releases it.
+		deadline, _ := ctx.Deadline()
+		lease, acquired, err := acquireMaintenanceUntil(context.Background(), deadline, tsm.config.Stateless, tsm.config.CatalogType, paths...)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("catalog maintenance is already running; timed out waiting: %w", ctx.Err())
+			}
+			return nil, err
+		}
+		if acquired {
+			return lease, nil
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("catalog maintenance is already running; timed out waiting: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
 }

@@ -8,13 +8,52 @@
 package ducklake
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
 
-	_ "github.com/duckdb/duckdb-go/v2"
+	duckdb "github.com/duckdb/duckdb-go/v2"
+	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
+
+func TestPostgresSpillWarning(t *testing.T) {
+	previous := logger.Logger
+	t.Cleanup(func() { logger.Logger = previous })
+	for _, who := range []string{"writer", "node", "compaction", "tiering", "tiering-maintenance"} {
+		for _, configured := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/configured=%t", who, configured), func(t *testing.T) {
+				var logs bytes.Buffer
+				logger.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+				db, err := sql.Open("duckdb", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				spill := ""
+				if configured {
+					spill = t.TempDir()
+				}
+				ApplyHomerDuckDBDefaults(db, 1, "256MB", spill, "POSTGRES://user:private@localhost/lake", who, CatalogPostgres)
+				warned := strings.Contains(logs.String(), "PostgreSQL catalog has no local spill directory")
+				if warned == configured {
+					t.Fatalf("warning present=%t with configured=%t: %s", warned, configured, logs.String())
+				}
+				if warned && (!strings.Contains(logs.String(), "where="+who) || !strings.Contains(logs.String(), "tuning.temp_directory")) {
+					t.Fatal("spill warning lacks component or configuration hint")
+				}
+				if strings.Contains(logs.String(), "private") {
+					t.Fatal("spill warning exposed credentials")
+				}
+			})
+		}
+	}
+}
 
 // TestApplyDuckDBTuning_AllSet opens a fresh in-memory DuckDB, applies
 // every tuning knob, and asserts each setting takes effect via
@@ -86,12 +125,71 @@ func TestApplyDuckDBTuning_NilDB(t *testing.T) {
 	ApplyDuckDBTuning(nil, 4, "1GB", "/tmp", "test")
 }
 
+// TestApplyDuckDBTuning_CreatesTempDirectory is the mkdir half of
+// sipcapture/homer#1020: SET temp_directory must succeed even when the
+// operator path does not exist yet (volume mount over /data/homer).
+func TestApplyDuckDBTuning_CreatesTempDirectory(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	spill := t.TempDir() + "/nested/spill"
+	ApplyDuckDBTuning(db, 0, "", spill, "test")
+	if st, err := os.Stat(spill); err != nil || !st.IsDir() {
+		t.Fatalf("temp_directory not created: %v", err)
+	}
+	if got := getSetting(t, db, "temp_directory"); !strings.Contains(got, spill) {
+		t.Fatalf("temp_directory = %q, want path containing %q", got, spill)
+	}
+}
+
+// TestApplyHomerDuckDBDefaults_EmptyKnobsUsesCatalogSpill covers the
+// TieredStorageManager path: empty operator tuning still pins spill next
+// to the catalog instead of cwd/.tmp (#1020).
+func TestApplyHomerDuckDBDefaults_EmptyKnobsUsesCatalogSpill(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	tmp := t.TempDir()
+	catalog := tmp + "/homer_catalog.sqlite"
+	ApplyHomerDuckDBDefaults(db, 0, "", "", catalog, "tiering", CatalogSQLite)
+	wantSpill := tmp + "/.duckdb_spill"
+	if got := getSetting(t, db, "temp_directory"); !strings.Contains(got, wantSpill) {
+		t.Fatalf("temp_directory = %q, want path containing %q", got, wantSpill)
+	}
+	if got := getSetting(t, db, "preserve_insertion_order"); got != "false" {
+		t.Fatalf("preserve_insertion_order = %q, want false", got)
+	}
+}
+
+// TestApplyHomerDuckDBDefaults_ExplicitTempDirectoryWins ensures operator
+// HOMER_*_TUNING_TEMP_DIRECTORY is not replaced by the catalog-dir default.
+func TestApplyHomerDuckDBDefaults_ExplicitTempDirectoryWins(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	tmp := t.TempDir()
+	spill := tmp + "/explicit-spill"
+	ApplyHomerDuckDBDefaults(db, 1, "256MB", spill, tmp+"/catalog.sqlite", "tiering", CatalogSQLite)
+	if got := getSetting(t, db, "temp_directory"); !strings.Contains(got, spill) {
+		t.Fatalf("temp_directory = %q, want path containing %q", got, spill)
+	}
+}
+
 // TestDefaultSpillDirectory verifies the spill dir is derived from the
 // catalog location and created on disk, and that degenerate catalog paths
 // yield "" (leave temp_directory untouched).
 func TestDefaultSpillDirectory(t *testing.T) {
 	tmp := t.TempDir()
-	got := DefaultSpillDirectory(tmp + "/homer_catalog.sqlite")
+	got := DefaultSpillDirectory(tmp+"/homer_catalog.sqlite", CatalogSQLite)
 	want := tmp + "/.duckdb_spill"
 	if got != want {
 		t.Fatalf("DefaultSpillDirectory = %q, want %q", got, want)
@@ -100,10 +198,10 @@ func TestDefaultSpillDirectory(t *testing.T) {
 		t.Fatalf("spill directory not created: %v", err)
 	}
 
-	if got := DefaultSpillDirectory("homer_catalog.sqlite"); got != "" {
+	if got := DefaultSpillDirectory("homer_catalog.sqlite", CatalogSQLite); got != "" {
 		t.Fatalf("bare filename: got %q, want empty", got)
 	}
-	if got := DefaultSpillDirectory(""); got != "" {
+	if got := DefaultSpillDirectory("", CatalogSQLite); got != "" {
 		t.Fatalf("empty path: got %q, want empty", got)
 	}
 }
@@ -168,6 +266,9 @@ func TestS3ClientSettingsSQL_CustomURLStyle(t *testing.T) {
 	if !strings.Contains(joined, "SET s3_url_style = 'vhost';") {
 		t.Fatalf("S3ClientSettingsSQL should set vhost URL style:\n%s", joined)
 	}
+	if !strings.Contains(joined, "SET s3_session_token = '';") {
+		t.Fatalf("S3ClientSettingsSQL should clear ambient session token:\n%s", joined)
+	}
 }
 
 // TestEnsureWriterAzureSecret_EmptyCredsFailsFast is a regression test for
@@ -200,6 +301,124 @@ func TestEnsureWriterAzureSecret_EmptyCredsFailsFast(t *testing.T) {
 	}
 }
 
+// TestApplyExternalFileCachePolicy covers sipcapture/homer#1076: DuckLake
+// reads its parquet files without cache validation, so the cache is off by
+// default for local lakes and stays on when any lake is remote.
+func TestApplyExternalFileCachePolicy(t *testing.T) {
+	on, off := true, false
+	cases := []struct {
+		name      string
+		enabled   *bool
+		dataPaths []string
+		want      string
+	}{
+		{"local lake disables", nil, []string{"/var/lib/homer/parquet"}, "false"},
+		{"all local volumes disable", nil, []string{"/hot", "", "/cold"}, "false"},
+		{"remote lake keeps default", nil, []string{"s3://bucket/lake"}, "true"},
+		{"mixed volumes keep default", nil, []string{"/hot", "az://container/cold"}, "true"},
+		{"no lake paths keep default", nil, nil, "true"},
+		{"explicit on wins for local", &on, []string{"/var/lib/homer/parquet"}, "true"},
+		{"explicit off wins for remote", &off, []string{"s3://bucket/lake"}, "false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("duckdb", "")
+			if err != nil {
+				t.Fatalf("open duckdb: %v", err)
+			}
+			defer db.Close()
+
+			ApplyExternalFileCachePolicy(db, tc.enabled, tc.dataPaths, "test")
+
+			if got := getSetting(t, db, "enable_external_file_cache"); got != tc.want {
+				t.Fatalf("enable_external_file_cache = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyExternalFileCachePolicy_NilDB(t *testing.T) {
+	ApplyExternalFileCachePolicy(nil, nil, []string{"/data"}, "test")
+}
+
+// TestApplyWritePathExternalFileCache covers sipcapture/homer#1074: writer,
+// compaction and tiering read each parquet once and delete it, so the cache
+// stays off even for a remote lake unless the operator forces it on.
+func TestApplyWritePathExternalFileCache(t *testing.T) {
+	on, off := true, false
+	cases := []struct {
+		name    string
+		enabled *bool
+		want    string
+	}{
+		{"default off", nil, "false"},
+		{"explicit on", &on, "true"},
+		{"explicit off", &off, "false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("duckdb", "")
+			if err != nil {
+				t.Fatalf("open duckdb: %v", err)
+			}
+			defer db.Close()
+
+			ApplyWritePathExternalFileCache(db, tc.enabled, "test")
+
+			if got := getSetting(t, db, "enable_external_file_cache"); got != tc.want {
+				t.Fatalf("enable_external_file_cache = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyWritePathExternalFileCache_NilDB(t *testing.T) {
+	ApplyWritePathExternalFileCache(nil, nil, "test")
+}
+
+func TestS3SecretVisibleOnOtherPoolConnections(t *testing.T) {
+	connector, err := duckdb.NewConnector("", func(execer driver.ExecerContext) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	defer db.Close()
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	if _, err := c1.ExecContext(ctx, `
+CREATE SECRET homer_writer_s3 (
+	TYPE S3,
+	KEY_ID 'k',
+	SECRET 's',
+	REGION 'us-east-1',
+	ENDPOINT '127.0.0.1:9000',
+	URL_STYLE 'path',
+	USE_SSL false
+);`); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	var n int
+	if err := c2.QueryRowContext(ctx, `SELECT count(*) FROM duckdb_secrets() WHERE name = 'homer_writer_s3'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("secret created on c1 is not visible on c2 (count=%d)", n)
+	}
+}
+
 func getSetting(t *testing.T, db *sql.DB, name string) string {
 	t.Helper()
 	var v string
@@ -207,4 +426,26 @@ func getSetting(t *testing.T, db *sql.DB, name string) string {
 		t.Fatalf("current_setting(%q): %v", name, err)
 	}
 	return strings.TrimSpace(v)
+}
+
+func TestSpillWarningUsesCatalogType(t *testing.T) {
+	previous := logger.Logger
+	t.Cleanup(func() { logger.Logger = previous })
+	for _, typ := range []CatalogType{CatalogSQLite, CatalogPostgres} {
+		t.Run(string(typ), func(t *testing.T) {
+			var logs bytes.Buffer
+			logger.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			db, err := sql.Open("duckdb", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			// A relative path gives neither backend a default local spill directory.
+			ApplyHomerDuckDBDefaults(db, 1, "256MB", "", "catalog.sqlite", "writer", typ)
+			warned := strings.Contains(logs.String(), "PostgreSQL catalog has no local spill directory")
+			if warned != (typ == CatalogPostgres) {
+				t.Fatalf("type %q: warning present=%t", typ, warned)
+			}
+		})
+	}
 }

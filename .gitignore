@@ -87,3 +87,6 @@ gamedata/
 
 # Nix
 .direnv
+
+# Python scenario harness bytecode
+__pycache__/

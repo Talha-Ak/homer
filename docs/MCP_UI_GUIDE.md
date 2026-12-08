@@ -19,6 +19,7 @@ Add the `mcp` section to your `homer-core.json`:
     "mode": "hybrid",
     "homer_base_url": "http://127.0.0.1:8080",
     "homer_token": "replace-with-jwt-token",
+    "homer_auth_header": "",
     "default_limit": 100,
     "sql_default_limit": 100,
     "request_timeout_sec": 30,
@@ -27,7 +28,7 @@ Add the `mcp` section to your `homer-core.json`:
       "provider": "openai",
       "base_url": "https://api.openai.com/v1",
       "api_key": "",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "temperature": 0.1,
       "max_tokens": 400,
       "timeout_sec": 15
@@ -41,7 +42,8 @@ Add the `mcp` section to your `homer-core.json`:
 - `enable` - Enables the MCP module at server startup.
 - `mode` - Global mode policy: `hybrid`, `structured`, or `sql`.
 - `homer_base_url` - Base URL for coordinator API calls.
-- `homer_token` - Bearer JWT token used by MCP HTTP calls.
+- `homer_token` - Secret used by MCP HTTP calls. Sent as `Authorization: Bearer <token>` by default, or via the header named in `homer_auth_header` (raw, no prefix) when set.
+- `homer_auth_header` - Header name (e.g. `Auth-Token`) to send `homer_token` as a static secret instead of a Bearer JWT — avoids daily token rotation since Homer's config has no hot-reload. Empty (default) preserves the Bearer-JWT behavior. See [MCP.md § Security](MCP.md#11-security).
 - `default_limit` - Default row limit for structured mode.
 - `sql_default_limit` - Default row limit for SQL mode.
 - `request_timeout_sec` - HTTP timeout for MCP backend calls.
@@ -54,7 +56,7 @@ To enable LLM parsing:
 - set `mcp.llm.enable=true`
 - set `mcp.llm.base_url` to any OpenAI-compatible chat-completions endpoint
 - set `mcp.llm.api_key` only when the provider requires it (Ollama / vLLM / LM Studio do not)
-- override `model` to match the provider (`gpt-4o-mini`, `llama3.1`, `qwen2.5`, …)
+- override `model` to match the provider (`gpt-6-luna`, `llama3.1`, `qwen2.5`, …)
 
 The LLM client speaks the OpenAI Chat Completions JSON-mode protocol, so any
 OpenAI-compatible backend works:
@@ -139,7 +141,7 @@ selector in the AI tab.
     "parser": {
       "used": "llm",
       "requested": "auto",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "latency_ms": 412
     }
   }
@@ -187,12 +189,15 @@ Notes:
 - `show sql for INVITE messages for today`
 - `find calls from src ip 10.10.0.5`
 - `find call-id abc-123 in the last hour`
+- `find cid abc-123-xyz in the last hour`
+- `find all calls in the last 15 minutes that were rejected with 608`
+- `show all calls involving 'Linphone'`
 
 ## 6. Security Notes
 
 - SQL queries are validated server-side before execution.
 - Dangerous SQL operations are blocked by validator rules.
-- Use short-lived token for `mcp.homer_token` when possible.
+- Use short-lived token for `mcp.homer_token` when possible; for unattended deployments where daily rotation isn't practical, use `mcp.homer_auth_header` with a static, revocable Coordinator Auth-Token instead.
 
 ## 7. Troubleshooting
 

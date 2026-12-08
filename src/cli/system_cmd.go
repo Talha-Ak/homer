@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/sipcapture/homer-core/src/config"
+	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
@@ -29,51 +31,6 @@ func tableNameFromFQN(table string) string {
 // reBrokenParquetCLI matches DuckDB errors about unreadable parquet files.
 var reBrokenParquetCLI = regexp.MustCompile(
 	`Cannot open file "([^"]+\.parquet)"|Invalid footer.*for file '([^']+\.parquet)'`)
-
-// catalogPathToAbsCLI converts a DuckLake catalog-relative path to an absolute filesystem path.
-func catalogPathToAbsCLI(dataPath, tableName, catalogPath string) string {
-	if filepath.IsAbs(catalogPath) {
-		return catalogPath
-	}
-	if dataPath == "" {
-		return catalogPath
-	}
-	if strings.HasPrefix(catalogPath, "main/") {
-		return filepath.Join(dataPath, catalogPath)
-	}
-	return filepath.Join(dataPath, "main", tableName, catalogPath)
-}
-
-// isGhostOrCorruptCLI returns true if the given parquet file is missing, too small,
-// or does not have valid Parquet magic bytes ("PAR1") at the start and end.
-func isGhostOrCorruptCLI(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return true
-	}
-	// Minimum valid Parquet: 4 (magic) + 4 (footer len) + 4 (magic) = 12 bytes
-	if info.Size() < 12 {
-		return true
-	}
-
-	head := make([]byte, 4)
-	if _, err := f.Read(head); err != nil || string(head) != "PAR1" {
-		return true
-	}
-
-	tail := make([]byte, 4)
-	if _, err := f.ReadAt(tail, info.Size()-4); err != nil || string(tail) != "PAR1" {
-		return true
-	}
-
-	return false
-}
 
 // SystemFlags holds flags for the "homer system" subcommand.
 type SystemFlags struct {
@@ -138,7 +95,7 @@ func RegisterSystemFlags() (*flag.FlagSet, *systemFlagRefs) {
 	refs.RebuildCleanupOrphans = fs.Bool("rebuild-cleanup-orphans", false, "with --rebuild-catalog: after a successful rebuild, sweep genuinely unreferenced leftover files (registered originals are kept)")
 	refs.InstallExtensions = fs.Bool("install-extensions", false, "install DuckDB extensions (ducklake, sqlite, httpfs, aws) and exit")
 	refs.Reload = fs.Bool("reload", false, "send SIGHUP to running homer-core process to reload config")
-	refs.PidFile = fs.String("pid-file", "/var/run/homer-core.pid", "path to PID file (used with --reload)")
+	refs.PidFile = fs.String("pid-file", "/run/homer-core/homer-core.pid", "path to PID file (used with --reload)")
 	refs.DuckDBVersion = fs.Bool("duckdb-version", false, "show DuckDB version and exit")
 	refs.GenerateExampleConfig = fs.Bool("generate-example-config", false, "generate example JSON configuration and exit")
 
@@ -209,7 +166,7 @@ func RunSystemCmd(f SystemFlags) error {
 
 // ---- compaction ------------------------------------------------------------
 
-func runCompaction(f SystemFlags) error {
+func runCompaction(f SystemFlags) (retErr error) {
 	cfg, err := config.Load(f.ConfigPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
@@ -218,13 +175,33 @@ func runCompaction(f SystemFlags) error {
 	logger.InitLoggerSimple("info", true, false)
 
 	duckCfg := duckLakeConfigFromModular(cfg)
+	catalogPath, err := ducklake.PrimaryCatalogPath(duckCfg)
+	if err != nil {
+		return err
+	}
+	lease, acquired, err := ducklake.AcquireMaintenance(context.Background(), cfg.Stateless, duckCfg.CatalogType, catalogPath)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return fmt.Errorf("catalog maintenance is already running")
+	}
+	defer func() {
+		if err := lease.Check(); err != nil {
+			retErr = err
+		}
+		lease.Release()
+	}()
 	manager, err := ducklake.NewManager(duckCfg)
 	if err != nil {
 		return fmt.Errorf("failed to init DuckLake: %w", err)
 	}
 	defer manager.Stop()
 
-	db := manager.GetDB()
+	if err := lease.Check(); err != nil {
+		return err
+	}
+	db := maintenancelock.DB{Raw: manager.GetDB(), Lease: lease}
 	lakeName := manager.GetLakeName()
 	dataPath := duckCfg.DataPath
 
@@ -402,16 +379,15 @@ func runCompaction(f SystemFlags) error {
 	return nil
 }
 
-func discoverDuckLakeTables(db *sql.DB, lakeName string) ([]string, error) {
-	query := fmt.Sprintf(`
+func discoverDuckLakeTables(db maintenancelock.SQL, lakeName string) ([]string, error) {
+	query := `
 		SELECT table_name 
 		FROM information_schema.tables 
-		WHERE table_catalog = '%s' 
+		WHERE table_catalog = ?
 		  AND table_schema = 'main'
-		  AND table_name LIKE 'hep_proto_%%'
-	`, lakeName)
+		  AND ` + ducklake.ManagedLakeTablePredicate
 
-	rows, err := db.Query(query)
+	rows, err := db.Query(query, lakeName)
 	if err != nil {
 		return nil, err
 	}
@@ -433,67 +409,44 @@ func discoverDuckLakeTables(db *sql.DB, lakeName string) ([]string, error) {
 // are scanned — these are the ones that block merge operations.
 //
 // Returns the number of stale/corrupt entries removed.
-func repairCatalog(db *sql.DB, lakeName, dataPath string) (int, error) {
-	metadataSchema := fmt.Sprintf("__ducklake_metadata_%s", lakeName)
-
-	// Scan only active entries to avoid touching already-expired history.
-	rows, err := db.Query(fmt.Sprintf(`
-		SELECT f.data_file_id, t.table_name, f.path
-		FROM %s.ducklake_data_file f
-		JOIN %s.ducklake_table t ON t.table_id = f.table_id
-		WHERE f.end_snapshot IS NULL
-	`, metadataSchema, metadataSchema))
-	if err != nil {
-		return 0, fmt.Errorf("failed to query catalog files: %w", err)
-	}
-
-	type fileEntry struct {
-		id        int64
-		tableName string
-		path      string
-		absPath   string
-	}
-	var stale []fileEntry
-	for rows.Next() {
-		var e fileEntry
-		if err := rows.Scan(&e.id, &e.tableName, &e.path); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("failed to scan catalog row: %w", err)
-		}
-		e.absPath = catalogPathToAbsCLI(dataPath, e.tableName, e.path)
-		if isGhostOrCorruptCLI(e.absPath) {
-			stale = append(stale, e)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	if len(stale) == 0 {
+func repairCatalog(db maintenancelock.SQL, lakeName, dataPath string) (int, error) {
+	if ducklake.IsRemoteLakeDataPath(dataPath) {
 		return 0, nil
 	}
-
-	for _, e := range stale {
-		logger.Info("Removing stale/corrupt catalog entry", "data_file_id", e.id, "table", e.tableName, "path", e.path)
-		if _, err := db.Exec(
-			fmt.Sprintf(`DELETE FROM %s.ducklake_data_file WHERE data_file_id = ?`, metadataSchema),
-			e.id,
-		); err != nil {
-			logger.Warn("Failed to remove stale entry", "data_file_id", e.id, "error", err)
-			continue
-		}
-		_ = os.Remove(e.absPath)
+	scan, err := ducklake.ScanGhostFiles(db.Query, lakeName, dataPath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to scan catalog files: %w", err)
+	}
+	if len(scan.Ghosts) == 0 {
+		return 0, nil
+	}
+	// A removed entry makes its file an orphan for delete_orphaned_files.
+	if scan.Refused {
+		return 0, fmt.Errorf("catalog repair refused, no entry removed: %s (data_path=%s)",
+			scan.RefuseReason, dataPath)
 	}
 
-	return len(stale), nil
+	removed := 0
+	for _, g := range scan.Ghosts {
+		logger.Info("Removing stale/corrupt catalog entry", "data_file_id", g.DataFileID,
+			"table", g.Schema+"."+g.Table, "path", g.Path)
+		if err := ducklake.DeleteDataFileEntry(db.Exec, lakeName, g.DataFileID); err != nil {
+			logger.Warn("Failed to remove stale entry", "data_file_id", g.DataFileID, "error", err)
+			continue
+		}
+		if g.Exists {
+			_ = os.Remove(g.Path)
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // recoverCatalog re-ingests parquet files from disk into DuckLake tables.
 // Use this when ducklake_data_file entries are missing but the parquet files still exist.
 // It works by reading each parquet file on disk and inserting its rows into the live DuckLake table.
 // The original parquet files become orphans which can be cleaned with ducklake_delete_orphaned_files.
-func recoverCatalog(db *sql.DB, lakeName, dataPath string) (int, error) {
+func recoverCatalog(db maintenancelock.SQL, lakeName, dataPath string) (int, error) {
 	// Discover tables from the catalog (they should still exist in ducklake_table even if data files are gone).
 	tables, err := discoverDuckLakeTables(db, lakeName)
 	if err != nil {
@@ -571,6 +524,9 @@ func rebuildCatalog(f SystemFlags) error {
 	duckCfg := duckLakeConfigFromModular(cfg)
 	dataPath := duckCfg.DataPath
 	catalogPath := duckCfg.CatalogPath
+	if duckCfg.CatalogType == ducklake.CatalogPostgres {
+		return fmt.Errorf("rebuild-catalog requires a SQLite file; PostgreSQL catalog recovery must use PostgreSQL tools")
+	}
 
 	if ducklake.IsRemoteLakeDataPath(dataPath) {
 		return fmt.Errorf("rebuild-catalog requires a local data_path; got %q", dataPath)
@@ -714,7 +670,7 @@ func listOnDiskTables(dataPath string) ([]string, error) {
 
 // tableHasParquet reports whether the table has at least one hive-partitioned
 // data parquet file (date=…/), ignoring *-delete.parquet tombstones.
-func tableHasParquet(db *sql.DB, dataPath, table string) bool {
+func tableHasParquet(db maintenancelock.SQL, dataPath, table string) bool {
 	pattern := parquetDataGlobPattern(dataPath, table)
 	var n int
 	if err := db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM glob('%s')", pattern)).Scan(&n); err != nil {
@@ -725,7 +681,7 @@ func tableHasParquet(db *sql.DB, dataPath, table string) bool {
 
 // duckLakeTableExists reports whether a table already exists in the catalog
 // (the known HEP tables are auto-created by NewManager).
-func duckLakeTableExists(db *sql.DB, lakeName, table string) bool {
+func duckLakeTableExists(db maintenancelock.SQL, lakeName, table string) bool {
 	q := fmt.Sprintf(`SELECT COUNT(*) FROM information_schema.tables
 		WHERE table_catalog = '%s' AND table_schema = 'main' AND table_name = '%s'`,
 		lakeName, table)
@@ -761,7 +717,7 @@ const duckLakeUserColumnsProjection = `COLUMNS(c -> NOT regexp_matches(c, '^_duc
 //   - the ORIGINAL files are KEPT and become referenced by the catalog, instead
 //     of being replaced by fresh copies that left the originals orphaned and
 //     later deleted by delete_orphaned_files.
-func registerTableFiles(db *sql.DB, lakeName, dataPath, table string) (filesRegistered int, rows int64, err error) {
+func registerTableFiles(db maintenancelock.SQL, lakeName, dataPath, table string) (filesRegistered int, rows int64, err error) {
 	pattern := parquetDataGlobPattern(dataPath, table)
 	fqn := fmt.Sprintf("%s.main.%s", lakeName, table)
 
@@ -814,7 +770,7 @@ func registerTableFiles(db *sql.DB, lakeName, dataPath, table string) (filesRegi
 			"table", table, "files", len(files), "error", e.Error())
 		var skipped int
 		for i, file := range files {
-			if isGhostOrCorruptCLI(file) {
+			if ducklake.IsUnreadableParquet(file) {
 				logger.Warn("rebuild-catalog: skipping unreadable/corrupt parquet", "table", table, "file", file)
 				skipped++
 				continue
@@ -852,7 +808,7 @@ func registerTableFiles(db *sql.DB, lakeName, dataPath, table string) (filesRegi
 
 // listTableParquetFiles returns the on-disk data parquet files matching pattern,
 // sorted so partitions are ingested in a stable order.
-func listTableParquetFiles(db *sql.DB, pattern string) ([]string, error) {
+func listTableParquetFiles(db maintenancelock.SQL, pattern string) ([]string, error) {
 	rows, err := db.Query(fmt.Sprintf("SELECT file FROM glob('%s') ORDER BY file", pattern))
 	if err != nil {
 		return nil, err
@@ -875,7 +831,7 @@ func escapeSQLLiteral(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
-func logDuckLakeSmallFiles(db *sql.DB, lakeName string, stage string, limit int) {
+func logDuckLakeSmallFiles(db maintenancelock.SQL, lakeName string, stage string, limit int) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -924,7 +880,7 @@ func installDuckDBExtensions() error {
 	}
 	defer db.Close()
 
-	extensions := []string{"ducklake", "sqlite", "httpfs", "aws", "azure"}
+	extensions := []string{"ducklake", "sqlite", "httpfs", "aws", "azure", "postgres"}
 
 	for _, ext := range extensions {
 		fmt.Printf("Installing %s extension...\n", ext)

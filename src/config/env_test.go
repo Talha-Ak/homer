@@ -8,8 +8,26 @@
 package config
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLoadSettingsDBConnectionStringFromEnv(t *testing.T) {
+	dsn := "postgres://homer:test@127.0.0.1/homer_settings?sslmode=disable"
+	t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_PATH", dsn)
+	t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_TYPE", "postgres")
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Coordinator.SettingsDBType != "postgres" {
+		t.Fatal("settings database type environment override was not loaded")
+	}
+	if cfg.Coordinator.SettingsDBPath != dsn {
+		t.Fatal("PostgreSQL settings DSN environment override was not loaded")
+	}
+}
 
 // TestLoad_EnvScalars_AllSections pins down that every scalar HOMER_*
 // env var from a typical production docker-compose set must land in
@@ -54,15 +72,16 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 		"HOMER_INGEST_HEP_DEDUPLICATE":            "false",
 
 		// === storage / DuckLake ===
-		"HOMER_STORAGE_DUCKLAKE_CATALOG_TYPE":          "sqlite",
-		"HOMER_STORAGE_DUCKLAKE_CATALOG_PATH":          "/data/homer/homer_catalog.sqlite",
-		"HOMER_STORAGE_DUCKLAKE_DATA_PATH":             "/data/homer/parquet",
-		"HOMER_STORAGE_DUCKLAKE_LAKE_NAME":             "homer_lake",
-		"HOMER_STORAGE_DUCKLAKE_BATCH_SIZE":            "10000",
-		"HOMER_STORAGE_DUCKLAKE_FLUSH_INTERVAL_SEC":    "30",
-		"HOMER_STORAGE_DUCKLAKE_TUNING_MEMORY_LIMIT":   "4GB",
-		"HOMER_STORAGE_DUCKLAKE_TUNING_THREADS":        "2",
-		"HOMER_STORAGE_DUCKLAKE_TUNING_TEMP_DIRECTORY": "/data/homer/.duckdb_spill",
+		"HOMER_STORAGE_DUCKLAKE_CATALOG_TYPE":               "sqlite",
+		"HOMER_STORAGE_DUCKLAKE_CATALOG_PATH":               "/data/homer/homer_catalog.sqlite",
+		"HOMER_STORAGE_DUCKLAKE_DATA_PATH":                  "/data/homer/parquet",
+		"HOMER_STORAGE_DUCKLAKE_LAKE_NAME":                  "homer_lake",
+		"HOMER_STORAGE_DUCKLAKE_BATCH_SIZE":                 "10000",
+		"HOMER_STORAGE_DUCKLAKE_FLUSH_INTERVAL_SEC":         "30",
+		"HOMER_STORAGE_DUCKLAKE_TUNING_MEMORY_LIMIT":        "4GB",
+		"HOMER_STORAGE_DUCKLAKE_TUNING_THREADS":             "2",
+		"HOMER_STORAGE_DUCKLAKE_TUNING_TEMP_DIRECTORY":      "/data/homer/.duckdb_spill",
+		"HOMER_STORAGE_DUCKLAKE_TUNING_EXTERNAL_FILE_CACHE": "true",
 
 		// === storage / compaction ===
 		"HOMER_STORAGE_DUCKLAKE_COMPACTION_ENABLE":                       "true",
@@ -85,7 +104,7 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 		// === node / flight server ===
 		"HOMER_NODE_FLIGHT_SERVER_HOST":             "0.0.0.0",
 		"HOMER_NODE_FLIGHT_SERVER_PORT":             "50051",
-		"HOMER_NODE_FLIGHT_SERVER_AUTH_TOKEN":       "your-secret-token-here",
+		"HOMER_NODE_FLIGHT_SERVER_AUTH_TOKEN":       "env-flight-token",
 		"HOMER_NODE_FLIGHT_SERVER_MAX_MESSAGE_SIZE": "16777216",
 		"HOMER_NODE_FLIGHTSQL_SERVER_ENABLE":        "false",
 		"HOMER_NODE_DUCKLAKE_LAKE_NAME":             "homer_lake",
@@ -97,7 +116,7 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 		"HOMER_COORDINATOR_HTTP_SERVER_STATIC_PATH":  "/usr/local/homer-core/dist",
 		"HOMER_COORDINATOR_SETTINGS_DB_PATH":         "/data/homer/homer_settings.duckdb",
 		"HOMER_COORDINATOR_FLIGHTSQL_SERVER_ENABLE":  "false",
-		"HOMER_COORDINATOR_JWT_SECRET":               "change-this-to-a-secure-random-string-in-production",
+		"HOMER_COORDINATOR_JWT_SECRET":               "env-jwt-secret",
 		"HOMER_COORDINATOR_JWT_EXPIRE_HOURS":         "24",
 		"HOMER_COORDINATOR_AUTH_ADMIN_USER":          "admin",
 		"HOMER_COORDINATOR_AUTH_ADMIN_PASSWORD_HASH": "883ffc1f37fd0fe542b0fb9740035c4383e7d976c411161d24e62edace280f90",
@@ -157,6 +176,7 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 		{"Storage.DuckLake.Tuning.MemoryLimit", cfg.Storage.DuckLake.Tuning.MemoryLimit, "4GB"},
 		{"Storage.DuckLake.Tuning.Threads", cfg.Storage.DuckLake.Tuning.Threads, 2},
 		{"Storage.DuckLake.Tuning.TempDirectory", cfg.Storage.DuckLake.Tuning.TempDirectory, "/data/homer/.duckdb_spill"},
+		{"Storage.DuckLake.Tuning.ExternalFileCache", cfg.Storage.DuckLake.Tuning.ExternalFileCache != nil && *cfg.Storage.DuckLake.Tuning.ExternalFileCache, true},
 
 		// compaction
 		{"Compaction.Enable", cfg.Storage.DuckLake.Compaction.Enable, true},
@@ -175,7 +195,7 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 
 		// node
 		{"Node.FlightServer.Port", cfg.Node.FlightServer.Port, 50051},
-		{"Node.FlightServer.AuthToken", cfg.Node.FlightServer.AuthToken, "your-secret-token-here"},
+		{"Node.FlightServer.AuthToken", cfg.Node.FlightServer.AuthToken, "env-flight-token"},
 		{"Node.FlightServer.MaxMessageSize", cfg.Node.FlightServer.MaxMessageSize, 16777216},
 		{"Node.DuckLake.LakeName", cfg.Node.DuckLake.LakeName, "homer_lake"},
 
@@ -183,7 +203,7 @@ func TestLoad_EnvScalars_AllSections(t *testing.T) {
 		{"Coordinator.HTTPServer.Port", cfg.Coordinator.HTTPServer.Port, 8080},
 		{"Coordinator.HTTPServer.StaticPath", cfg.Coordinator.HTTPServer.StaticPath, "/usr/local/homer-core/dist"},
 		{"Coordinator.SettingsDBPath", cfg.Coordinator.SettingsDBPath, "/data/homer/homer_settings.duckdb"},
-		{"Coordinator.JWT.Secret", cfg.Coordinator.JWT.Secret, "change-this-to-a-secure-random-string-in-production"},
+		{"Coordinator.JWT.Secret", cfg.Coordinator.JWT.Secret, "env-jwt-secret"},
 		{"Coordinator.JWT.ExpireHours", cfg.Coordinator.JWT.ExpireHours, 24},
 		{"Coordinator.Auth.AdminUser", cfg.Coordinator.Auth.AdminUser, "admin"},
 		{"Coordinator.Auth.AdminPasswordHash", cfg.Coordinator.Auth.AdminPasswordHash, "883ffc1f37fd0fe542b0fb9740035c4383e7d976c411161d24e62edace280f90"},
@@ -404,7 +424,7 @@ func TestLoad_EnvSlice_CoordinatorNodes(t *testing.T) {
 		"HOMER_COORDINATOR_NODES_0_PORT":           "50051",
 		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_PORT": "0",
 		"HOMER_COORDINATOR_NODES_0_USE_TLS":        "false",
-		"HOMER_COORDINATOR_NODES_0_TOKEN":          "your-secret-token-here",
+		"HOMER_COORDINATOR_NODES_0_TOKEN":          "env-flight-token",
 		"HOMER_COORDINATOR_NODES_0_PRIORITY":       "1",
 	}
 	for k, v := range envs {
@@ -430,8 +450,8 @@ func TestLoad_EnvSlice_CoordinatorNodes(t *testing.T) {
 	if n.Port != 50051 {
 		t.Errorf("nodes[0].port: want 50051, got %d", n.Port)
 	}
-	if n.Token != "your-secret-token-here" {
-		t.Errorf("nodes[0].token: want your-secret-token-here, got %q", n.Token)
+	if n.Token != "env-flight-token" {
+		t.Errorf("nodes[0].token: want env-flight-token, got %q", n.Token)
 	}
 	if n.Priority != 1 {
 		t.Errorf("nodes[0].priority: want 1, got %d", n.Priority)
@@ -692,7 +712,7 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 		// Node: flight server + ducklake
 		"HOMER_NODE_FLIGHT_SERVER_HOST":             "0.0.0.0",
 		"HOMER_NODE_FLIGHT_SERVER_PORT":             "50051",
-		"HOMER_NODE_FLIGHT_SERVER_AUTH_TOKEN":       "your-secret-token-here",
+		"HOMER_NODE_FLIGHT_SERVER_AUTH_TOKEN":       "env-flight-token",
 		"HOMER_NODE_FLIGHT_SERVER_MAX_MESSAGE_SIZE": "16777216",
 		"HOMER_NODE_FLIGHTSQL_SERVER_ENABLE":        "false",
 		"HOMER_NODE_DUCKLAKE_LAKE_NAME":             "homer_lake",
@@ -722,7 +742,7 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 		"HOMER_COORDINATOR_HTTP_SERVER_STATIC_PATH":  "/usr/local/homer-core/dist",
 		"HOMER_COORDINATOR_SETTINGS_DB_PATH":         "/data/homer/homer_settings.duckdb",
 		"HOMER_COORDINATOR_FLIGHTSQL_SERVER_ENABLE":  "false",
-		"HOMER_COORDINATOR_JWT_SECRET":               "change-this-to-a-secure-random-string-in-production",
+		"HOMER_COORDINATOR_JWT_SECRET":               "env-jwt-secret",
 		"HOMER_COORDINATOR_JWT_EXPIRE_HOURS":         "24",
 		"HOMER_COORDINATOR_AUTH_ADMIN_USER":          "admin",
 		"HOMER_COORDINATOR_AUTH_ADMIN_PASSWORD_HASH": "883ffc1f37fd0fe542b0fb9740035c4383e7d976c411161d24e62edace280f90",
@@ -731,7 +751,7 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 		"HOMER_COORDINATOR_NODES_0_PORT":             "50051",
 		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_PORT":   "0",
 		"HOMER_COORDINATOR_NODES_0_USE_TLS":          "false",
-		"HOMER_COORDINATOR_NODES_0_TOKEN":            "your-secret-token-here",
+		"HOMER_COORDINATOR_NODES_0_TOKEN":            "env-flight-token",
 		"HOMER_COORDINATOR_NODES_0_PRIORITY":         "1",
 
 		// Log + Prometheus
@@ -822,7 +842,7 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 		// node
 		{"Node.FlightServer.Host", cfg.Node.FlightServer.Host, "0.0.0.0"},
 		{"Node.FlightServer.Port", cfg.Node.FlightServer.Port, 50051},
-		{"Node.FlightServer.AuthToken", cfg.Node.FlightServer.AuthToken, "your-secret-token-here"},
+		{"Node.FlightServer.AuthToken", cfg.Node.FlightServer.AuthToken, "env-flight-token"},
 		{"Node.FlightServer.MaxMessageSize", cfg.Node.FlightServer.MaxMessageSize, 16777216},
 		{"Node.FlightSQLServer.Enable", cfg.Node.FlightSQLServer.Enable, false},
 		{"Node.DuckLake.LakeName", cfg.Node.DuckLake.LakeName, "homer_lake"},
@@ -834,7 +854,7 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 		{"Coordinator.HTTPServer.StaticPath", cfg.Coordinator.HTTPServer.StaticPath, "/usr/local/homer-core/dist"},
 		{"Coordinator.SettingsDBPath", cfg.Coordinator.SettingsDBPath, "/data/homer/homer_settings.duckdb"},
 		{"Coordinator.FlightSQLServer.Enable", cfg.Coordinator.FlightSQLServer.Enable, false},
-		{"Coordinator.JWT.Secret", cfg.Coordinator.JWT.Secret, "change-this-to-a-secure-random-string-in-production"},
+		{"Coordinator.JWT.Secret", cfg.Coordinator.JWT.Secret, "env-jwt-secret"},
 		{"Coordinator.JWT.ExpireHours", cfg.Coordinator.JWT.ExpireHours, 24},
 		{"Coordinator.Auth.AdminUser", cfg.Coordinator.Auth.AdminUser, "admin"},
 		{"Coordinator.Auth.AdminPasswordHash", cfg.Coordinator.Auth.AdminPasswordHash, "883ffc1f37fd0fe542b0fb9740035c4383e7d976c411161d24e62edace280f90"},
@@ -909,12 +929,148 @@ func TestLoad_RealProductionEnvSet(t *testing.T) {
 	n := cfg.Coordinator.Nodes[0]
 	if n.Name != "local" || n.Host != "127.0.0.1" || n.Port != 50051 ||
 		n.FlightSQLPort != 0 || n.UseTLS ||
-		n.Token != "your-secret-token-here" || n.Priority != 1 {
+		n.Token != "env-flight-token" || n.Priority != 1 {
 		t.Errorf("coordinator.nodes[0] mismatch: %+v", n)
 	}
 
 	// --- log.output ------------------------------------------------
 	if len(cfg.Log.Output) != 1 || cfg.Log.Output[0] != "stdout" {
 		t.Errorf("log.output: want [stdout], got %v", cfg.Log.Output)
+	}
+}
+
+func TestCoordinatorNodeFlightSQLTLSFromEnv(t *testing.T) {
+	for k, v := range map[string]string{
+		"HOMER_COORDINATOR_NODES_0_NAME":                  "node-a",
+		"HOMER_COORDINATOR_NODES_0_HOST":                  "10.0.0.11",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_PORT":        "50055",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_TLS":         "true",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_CA_CERT":     "/etc/homer/ca.pem",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_SERVER_NAME": "node-a.homer.svc",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_ENABLE":          "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_CERT":            "/etc/homer/tls.crt",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_KEY":             "/etc/homer/tls.key",
+	} {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := Load(writeTmpConfig(t, `{}`))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(cfg.Coordinator.Nodes) != 1 {
+		t.Fatalf("nodes: got %d want 1", len(cfg.Coordinator.Nodes))
+	}
+	n := cfg.Coordinator.Nodes[0]
+	if !n.FlightSQLTLS || n.UseTLS {
+		t.Errorf("FlightSQLTLS=%v UseTLS=%v, want true/false", n.FlightSQLTLS, n.UseTLS)
+	}
+	if n.FlightSQLCACert != "/etc/homer/ca.pem" {
+		t.Errorf("FlightSQLCACert: got %q", n.FlightSQLCACert)
+	}
+	if n.FlightSQLServerName != "node-a.homer.svc" {
+		t.Errorf("FlightSQLServerName: got %q", n.FlightSQLServerName)
+	}
+	fs := cfg.Node.FlightSQLServer
+	if !fs.TLSEnable || fs.TLSCert != "/etc/homer/tls.crt" || fs.TLSKey != "/etc/homer/tls.key" {
+		t.Errorf("node flightsql_server TLS: got %+v", fs)
+	}
+}
+
+func TestLoadRejectsAllInOneLocalNodeFlightSQLTLSMismatch(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_PATH", filepath.Join(dir, "settings.duckdb"))
+	t.Setenv("HOMER_NODE_DUCKLAKE_CATALOG_PATH", filepath.Join(dir, "homer_catalog.sqlite"))
+	for k, v := range map[string]string{
+		"HOMER_COORDINATOR_ENABLE":                  "true",
+		"HOMER_COORDINATOR_FLIGHTSQL_SERVER_ENABLE": "true",
+		"HOMER_NODE_ENABLE":                         "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_ENABLE":        "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_ENABLE":    "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_CERT":      "/etc/homer/tls.crt",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_KEY":       "/etc/homer/tls.key",
+	} {
+		t.Setenv(k, v)
+	}
+
+	// No coordinator.nodes set: applyDefaults auto-injects a local node
+	// pointed at 127.0.0.1, but never carries node.flightsql_server's TLS
+	// setting onto it, so the coordinator's own proxy (enabled here) would
+	// dial its local FlightSQL listener in plaintext against a TLS-only
+	// server.
+	_, err := Load(writeTmpConfig(t, `{}`))
+	if err == nil {
+		t.Fatal("expected Load to reject an all-in-one setup that dials the local FlightSQL listener in plaintext")
+	}
+	if !strings.Contains(err.Error(), "flightsql_tls") {
+		t.Fatalf("expected the error to name flightsql_tls, got: %v", err)
+	}
+}
+
+// The check only protects the coordinator's own FlightSQL proxy dialing
+// coordinator.nodes. If that proxy is disabled, or the coordinator itself
+// is disabled, nothing dials the local listener, so the same node-side TLS
+// settings must not block config loading (used by reset-admin-password,
+// show-config, catalog, migrate-settings, and other commands that also
+// call config.Load).
+func TestLoadAllowsLocalNodeFlightSQLTLSWhenNothingDialsIt(t *testing.T) {
+	baseEnv := map[string]string{
+		"HOMER_NODE_ENABLE":                      "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_ENABLE":     "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_ENABLE": "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_CERT":   "/etc/homer/tls.crt",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_KEY":    "/etc/homer/tls.key",
+	}
+
+	t.Run("coordinator proxy disabled", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_PATH", filepath.Join(dir, "settings.duckdb"))
+		t.Setenv("HOMER_NODE_DUCKLAKE_CATALOG_PATH", filepath.Join(dir, "homer_catalog.sqlite"))
+		t.Setenv("HOMER_COORDINATOR_ENABLE", "true")
+		t.Setenv("HOMER_COORDINATOR_FLIGHTSQL_SERVER_ENABLE", "false")
+		for k, v := range baseEnv {
+			t.Setenv(k, v)
+		}
+		if _, err := Load(writeTmpConfig(t, `{}`)); err != nil {
+			t.Fatalf("Load failed even though nothing dials the local FlightSQL listener: %v", err)
+		}
+	})
+
+	t.Run("coordinator disabled", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_PATH", filepath.Join(dir, "settings.duckdb"))
+		t.Setenv("HOMER_NODE_DUCKLAKE_CATALOG_PATH", filepath.Join(dir, "homer_catalog.sqlite"))
+		t.Setenv("HOMER_COORDINATOR_ENABLE", "false")
+		for k, v := range baseEnv {
+			t.Setenv(k, v)
+		}
+		if _, err := Load(writeTmpConfig(t, `{}`)); err != nil {
+			t.Fatalf("Load failed even though the coordinator is disabled: %v", err)
+		}
+	})
+}
+
+func TestLoadAllowsAllInOneLocalNodeFlightSQLTLSWhenNodeSetExplicitly(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOMER_COORDINATOR_SETTINGS_DB_PATH", filepath.Join(dir, "settings.duckdb"))
+	t.Setenv("HOMER_NODE_DUCKLAKE_CATALOG_PATH", filepath.Join(dir, "homer_catalog.sqlite"))
+	for k, v := range map[string]string{
+		"HOMER_COORDINATOR_ENABLE":                    "true",
+		"HOMER_COORDINATOR_NODES_0_NAME":              "local",
+		"HOMER_COORDINATOR_NODES_0_HOST":              "127.0.0.1",
+		"HOMER_COORDINATOR_NODES_0_PORT":              "50051",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_TLS":     "true",
+		"HOMER_COORDINATOR_NODES_0_FLIGHTSQL_CA_CERT": "/etc/homer/local-ca.pem",
+		"HOMER_NODE_ENABLE":                           "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_ENABLE":          "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_ENABLE":      "true",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_CERT":        "/etc/homer/tls.crt",
+		"HOMER_NODE_FLIGHTSQL_SERVER_TLS_KEY":         "/etc/homer/tls.key",
+	} {
+		t.Setenv(k, v)
+	}
+
+	if _, err := Load(writeTmpConfig(t, `{}`)); err != nil {
+		t.Fatalf("Load failed even though the local node entry sets flightsql_tls: %v", err)
 	}
 }

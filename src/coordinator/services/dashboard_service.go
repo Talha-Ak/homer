@@ -11,11 +11,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/sipcapture/homer-core/src/config"
 )
+
+// ErrDashboardNotWritable is returned when the dashboard is visible (typically
+// shared) but the caller is not the owner and is not allowed to change it.
+var ErrDashboardNotWritable = errors.New("dashboard not writable")
 
 // DashboardService provides dashboard operations backed by dashboard_settings.
 type DashboardService struct {
@@ -113,16 +118,19 @@ func (s *DashboardService) CreateDashboard(ctx context.Context, username, dashbo
 	guid := newGUID()
 	sqlInsert := fmt.Sprintf(
 		`INSERT INTO dashboard_settings (guid, username, partid, dashboard_id, data, create_date)
-		 VALUES ('%s', '%s', %d, '%s', '%s', current_timestamp)
+		 VALUES ('%s', '%s', %d, '%s', $1, current_timestamp)
 		 RETURNING guid`,
 		escapeSQL(guid),
 		escapeSQL(username),
 		10,
 		escapeSQL(dashboardID),
-		escapeJSONData(string(data)),
 	)
 	var inserted string
-	if err := s.db.QueryRowContext(ctx, sqlInsert).Scan(&inserted); err != nil {
+	queryRow := s.db.QueryRowContext
+	if isPostgresSettings(s.db) {
+		queryRow = postgresQueryRow(s.db)
+	}
+	if err := queryRow(ctx, sqlInsert, jsonDataParam(string(data))).Scan(&inserted); err != nil {
 		return guid, err
 	}
 	if inserted != "" {
@@ -131,28 +139,70 @@ func (s *DashboardService) CreateDashboard(ctx context.Context, username, dashbo
 	return guid, nil
 }
 
-func (s *DashboardService) UpdateDashboard(ctx context.Context, username, dashboardID string, data json.RawMessage) (string, error) {
+func (s *DashboardService) UpdateDashboard(ctx context.Context, username, dashboardID string, data json.RawMessage, isAdmin bool) (string, error) {
 	if s.db == nil {
 		return "", fmt.Errorf("settings db not available")
 	}
 
+	target, err := s.GetDashboard(ctx, username, dashboardID)
+	if err != nil {
+		return "", err
+	}
+	if target == nil {
+		return "", nil
+	}
+	if !canWriteDashboard(*target, username, isAdmin) {
+		return "", ErrDashboardNotWritable
+	}
+
+	data, err = pinDashboardOwner(data, target.UserName)
+	if err != nil {
+		return "", err
+	}
+
+	// Key by guid so a shared id like "home" cannot clobber another user's row.
 	sqlUpdate := fmt.Sprintf(
 		`UPDATE dashboard_settings
-		 SET data = '%s'
-		 WHERE username = '%s' AND dashboard_id = '%s'
+		 SET data = $1
+		 WHERE guid = '%s'
 		 RETURNING guid`,
-		escapeJSONData(string(data)),
-		escapeSQL(username),
-		escapeSQL(dashboardID),
+		escapeSQL(target.GUID),
 	)
 	var guid string
-	if err := s.db.QueryRowContext(ctx, sqlUpdate).Scan(&guid); err != nil {
+	queryRow := s.db.QueryRowContext
+	if isPostgresSettings(s.db) {
+		queryRow = postgresQueryRow(s.db)
+	}
+	if err := queryRow(ctx, sqlUpdate, jsonDataParam(string(data))).Scan(&guid); err != nil {
 		if err == sql.ErrNoRows {
 			return "", nil
 		}
 		return "", err
 	}
 	return guid, nil
+}
+
+func canWriteDashboard(setting UserSetting, username string, isAdmin bool) bool {
+	if strings.EqualFold(setting.UserName, username) {
+		return true
+	}
+	return isAdmin && isDashboardShared(setting.Data)
+}
+
+func pinDashboardOwner(data json.RawMessage, owner string) (json.RawMessage, error) {
+	if owner == "" || len(data) == 0 {
+		return data, nil
+	}
+	merged := map[string]interface{}{}
+	if err := json.Unmarshal(data, &merged); err != nil {
+		return nil, err
+	}
+	merged["owner"] = owner
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
 }
 
 func (s *DashboardService) DeleteDashboard(ctx context.Context, username, dashboardID string) (bool, error) {
@@ -167,7 +217,11 @@ func (s *DashboardService) DeleteDashboard(ctx context.Context, username, dashbo
 		escapeSQL(dashboardID),
 	)
 	var deletedID int64
-	if err := s.db.QueryRowContext(ctx, query).Scan(&deletedID); err != nil {
+	queryRow := s.db.QueryRowContext
+	if isPostgresSettings(s.db) {
+		queryRow = postgresQueryRow(s.db)
+	}
+	if err := queryRow(ctx, query).Scan(&deletedID); err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}

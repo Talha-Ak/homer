@@ -23,9 +23,12 @@ Original error: Failed to create checkpoint ... failed to pin block
 (... GiB/... GiB used)
 ```
 
-A FATAL pin/checkpoint error **invalidates the in-memory DuckDB**. The
-process keeps running but every later flush/search fails until restart.
-Raise `memory_limit` and restart; retrying the flush cannot recover it.
+A FATAL pin/checkpoint error **invalidates the in-memory DuckDB**. Every
+later flush/search on it fails, and retrying the flush cannot recover it.
+When a flush hits such an error and the writer instance is confirmed
+invalidated, homer logs "Writer DuckDB instance was invalidated" and exits
+with status 1, so that a supervisor (the Docker restart policy, systemd,
+Kubernetes) restarts it. Raise `memory_limit` to keep it from happening again.
 
 ## Docker image (`ghcr.io/sipcapture/homer`)
 
@@ -340,9 +343,10 @@ Safety checks per partition, all inside the swap transaction: the partition's
 live row count must equal the merged row count both **before** and **after** the
 swap. Any mismatch — a concurrent flush, or rows still inlined in the catalog —
 rolls the transaction back and defers the partition to the next cycle, leaving
-the catalog exactly as it was. Tables with active row-level delete files, tables
-not partitioned by a single identity column, and lakes with un-flushed inlined
-rows are skipped entirely.
+the catalog exactly as it was. Tables with active row-level delete files and
+lakes with un-flushed inlined rows are skipped entirely. Tables not partitioned
+by a single identity column go through `ducklake_merge_adjacent_files` in the
+same cycle instead.
 
 Partitions are skipped individually, so one bad partition never stops the rest of
 a table: a partition is left alone when it holds row-level deletes, when it was
@@ -369,7 +373,10 @@ retention on. Only that partition is skipped — every other partition still
 compacts — and it becomes eligible again once the cutoff moves past it.
 
 Additionally, each native cycle takes a `VACUUM INTO` copy of the catalog first
-(keeping the last 3 as `<catalog>.bak-<timestamp>`), and verifies afterwards that
+(keeping the last 3 as `<catalog>.bak-<timestamp>`). The copy is made by a
+`homer catalog backup` child process, never inside the running server (see
+[Catalog protection](#catalog-protection-sipcapturehomer1048)); if it fails, the
+native merge is skipped for that cycle. The cycle also verifies afterwards that
 the catalog still has exactly one latest snapshot and no duplicate `snapshot_id`.
 If that check fails the native engine **switches itself off** until the process
 restarts and falls back to the DuckDB merge. To take an extra snapshot or rewind
@@ -409,6 +416,55 @@ path and would read that component as a column the table does not have.
 ```
 
 Leaving `engine` unset (or `"duckdb"`) uses the DuckLake merge.
+
+### Catalog protection ([sipcapture/homer#1048](https://github.com/sipcapture/homer/issues/1048))
+
+Up to 11.0.355 the native engine backed up the live catalog by opening it with
+a second SQLite library inside the server process (the pure-Go driver), while
+DuckDB's sqlite extension had the same file open. POSIX advisory locks belong to
+the process, so when the second library closed its file descriptor the kernel
+dropped the locks DuckDB relied on
+([How To Corrupt An SQLite Database, §2.2](https://www.sqlite.org/howtocorrupt.html)).
+Writes then ran without mutual exclusion and damaged B-tree pages: `PRAGMA
+integrity_check` reports "2nd reference to page" and freelist errors, rows of
+one catalog table show up in another (`table_id` holding a timestamp,
+`path` holding an integer), and in the worst case the file stops being a
+database. Since 11.0.356:
+
+- **No second SQLite library on a live catalog.** In-process helpers
+  (`BackupCatalog`, auto-repair, restore) refuse a catalog that DuckDB in this
+  process has attached. The pre-merge backup runs as a `homer catalog backup
+  --catalog <path>` child process.
+- **Compaction runs on its own DuckDB instance.** Retention, merge (both
+  engines), expire and file cleanup no longer share the DuckDB instance that
+  serves ingest and search. A DuckLake internal error during a merge (for
+  example `Attempted to dereference shared_ptr that is NULL`) now invalidates
+  only the compaction instance; it is reopened before the next cycle. A table
+  whose merge invalidates DuckDB twice is left out of `merge_adjacent_files`
+  until restart. Its memory budget is `compaction.memory_limit` (default
+  `2GB`, in addition to `tuning.memory_limit`); spill files go to
+  `<temp_directory>/compaction`.
+- **Integrity checks after the merge.** Before expire/cleanup write to the
+  catalog again, compaction checks `ducklake_data_file.table_id` for
+  non-integer values and runs `PRAGMA quick_check` through the `sqlite3` CLI
+  (a separate process; skipped if `sqlite3` is not installed). On damage,
+  compaction **stops until restart** with an error, so the last good
+  `.bak-*` copies are not rotated away.
+- **One malformed row no longer blocks deletion.** Before file cleanup,
+  rows of `ducklake_files_scheduled_for_deletion` that DuckLake cannot parse
+  (non-integer `data_file_id`, empty or numeric `path`, bad `path_is_relative`,
+  unparseable `schedule_start`) are saved to
+  `<catalog>.quarantine-<timestamp>.jsonl` and removed from the queue; the
+  parquet they referenced is reclaimed by `delete_orphaned_files`.
+- **Failing cleanup is an error, not a warning.** From the third consecutive
+  failure of expire, `cleanup_old_files`, `delete_orphaned_files` or the Azure
+  native cleanup, each failure is logged at ERROR with the length of the
+  deletion queue. Counters are also in the compaction stats
+  (`maintenance_consecutive_failures`, `catalog_damage_detected`).
+
+```json
+"compaction": { "enable": true, "memory_limit": "2GB" }
+```
 
 ### Recovering a corrupted catalog
 
@@ -488,8 +544,12 @@ Invalid type in column "table_id": column was declared as integer,
 found "date=YYYY-MM-DD/ducklake-….parquet" of type "text" instead.
 ```
 
-at least one `ducklake_data_file` row has a **parquet path string stored in the
-integer `table_id` column**. Startup auto-repair **detects** this and logs an
+at least one `ducklake_data_file` row has a **non-integer value stored in the
+integer `table_id` column** — a parquet path string, or (as in
+[#1048](https://github.com/sipcapture/homer/issues/1048)) a timestamp with the
+remaining columns NULL. The latter comes from SQLite page damage; check
+`sqlite3 CATALOG 'PRAGMA integrity_check'` and prefer restoring a `.bak-*` copy
+that passes it. Startup auto-repair **detects** this and logs an
 error pointing at `--rebuild-catalog`; it does **not** rewrite those rows
 (doing so safely requires re-registering files). Confirm with:
 
@@ -545,9 +605,10 @@ Requirements and behavior:
 - **Local storage** — for remote (`s3://`) `data_path` the writer **automatically
   falls back to the `duckdb` engine**, so compaction always runs.
 - **Partitioned, append-only tables only** — tables with active row-level delete
-  files, tables not partitioned by a single identity column, and lakes with
-  un-flushed inlined rows are skipped. HEP ingest is append-only and partitioned
-  by `date`, so Homer's tables qualify.
+  files and lakes with un-flushed inlined rows are skipped. Tables not
+  partitioned by a single identity column are handed to
+  `ducklake_merge_adjacent_files`. HEP, OTLP and Line Protocol tables are
+  partitioned by `date`, so they qualify.
 - Holds the `CatalogLock` for the fast metadata reads that plan a cycle and for
   the short per-partition swap transaction, never during the slow merge, so
   flush/ingest stays responsive. Reading the catalog without the lock would make

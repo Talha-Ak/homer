@@ -27,6 +27,19 @@ If **`coordinator.auth` is omitted** entirely (no `auth` key), the loader behave
 
 Optional **`coordinator.auth.fallback_auth_type`**: **`internal`** or **`ldap`**. On **`POST /api/v4/auth/sessions`** (and legacy v3 login), if authentication with the JSON **`type`** field fails, the coordinator tries **`fallback_auth_type`** once when it differs from the first attempt. Example: UI uses LDAP first; set **`"fallback_auth_type": "internal"`** so local **`users`** can still sign in when LDAP rejects the password or LDAP is temporarily unavailable.
 
+### Default login method
+
+The login UI lists the enabled password methods by ascending **`position`** from `GET /api/v4/auth/providers` and preselects the first. Internal is **0** and LDAP **1** unless configured, so internal is the default. To make LDAP the default while keeping internal login available (for example as a break-glass admin), give internal the higher position:
+
+```json
+"coordinator": {
+  "auth": { "type": "internal", "internal_position": 2 },
+  "ldap": { "enable": true, "host": "ldap.example.org", "position": 1 }
+}
+```
+
+**`auth.type`** is not the way to do this: `"ldap"` also turns off the internal admin bootstrap.
+
 ### Recommended: `coordinator.auth` object with `type`
 
 ```json
@@ -200,6 +213,7 @@ Under the **`coordinator`** object, set **`ldap`** (see `LDAPConfig` in `src/con
 | `group_filter` | Filter with **`%s`** for group search (default `(memberUid=%s)`). |
 | `group_attributes` | LDAP attributes on group entries (default `["memberOf"]` if empty). |
 | `use_dn_for_group_search` | Use user DN instead of login name in `group_filter`. |
+| `position` | Order of LDAP in `GET /auth/providers` (default **1**), compared with **`coordinator.auth.internal_position`** (default **0**). See [Default login method](#default-login-method). |
 
 ### Minimal example (search + user bind)
 
@@ -236,7 +250,10 @@ Content-Type: application/json
 
 ### Operational notes
 
-- LDAP users receive a JWT like local users; they are **not** automatically inserted into DuckDB `users` unless you add separate provisioning.
+- LDAP login is a directory session. The JWT records **`auth_source=ldap`** and the user DN in **`external_id`**. Homer does not look that session up in DuckDB `users` and does not copy a same-named local account's admin flag. A match is still a match when the names differ only by case or surrounding spaces.
+- **`PATCH /api/v4/me`** and self-service **`PATCH /api/v4/users/{id}`** return **403** for an LDAP session. The local password is left unchanged. Admin scope comes only from the directory group rules (`admin_group` / `admin_mode`).
+- Sessions issued before this change have no `auth_source`. They keep the previous behavior until they expire (`coordinator.jwt.expire_hours`).
+- LDAP users are **not** inserted into DuckDB `users`.
 - If `enable` is true but `host` is empty, the coordinator logs a warning and LDAP stays **disabled**.
 
 ---
@@ -307,10 +324,10 @@ After OAuth callback, the coordinator redirects the browser to **`callback_url`*
 
 | Rule | Behaviour |
 |------|-----------|
-| **`callback_url` set** | That URL is used. Optional `redirect_uri` must be a **relative path** on the same site (e.g. `/login`), not an external absolute URL. |
-| **`callback_url` empty** | Only **relative** `redirect_uri` values are allowed (must start with `/`, not `//`). |
+| **`callback_url` set** | That URL is used. A query `redirect_uri` is ignored. |
+| **`callback_url` empty** | `redirect_uri` is accepted only as a local path (`/login`). Scheme, host, userinfo, `//`, and backslash forms are rejected. |
 | **Absolute URL without `callback_url`** | Rejected (**400**) — prevents open redirects to attacker-controlled hosts. |
-| **Absolute `callback_url`** | Allowed; `redirect_uri` query must match the **same origin** (scheme + host) if both are sent. |
+| **Absolute `callback_url`** | Allowed when it is `http` or `https`. |
 
 Configure a fixed **`callback_url`** (e.g. `https://homer.example.org/`) in production. Do not rely on user-supplied absolute `redirect_uri` values.
 
@@ -334,10 +351,19 @@ Configure a fixed **`callback_url`** (e.g. `https://homer.example.org/`) in prod
 
 ### User mapping and provisioning
 
-- **Username** for JWT: `preferred_username` if present; else email with `@` replaced by `_`; else `oidc-<sub>`.
-- Existing users are matched by **username** first, then by **email**.
-- If no user exists and **`skip_auto_provision`** is `false` (default), a new DuckDB user is created with a random password hash (OAuth-only; password login is not intended for that row).
+Homer links an OAuth login to a DuckDB user by the OIDC pair **`iss` + `sub`** only. `preferred_username` and email are not login keys. A matching local name, including the bootstrap user **`admin`**, does not sign that identity in and does not copy the local **`is_admin`** flag.
+
+- **`sub`** comes from userinfo, or from the ID token when userinfo omits it. The two must agree when both are present. Login fails when `sub` is missing.
+- **`iss`** comes from userinfo, then the ID token (they must agree), then **`oauth2_provider.issuer`**, then a stable value derived from **`token_url`**. Set **`issuer`** to the provider's issuer string. Trailing slashes are ignored.
+- The ID token is read only from the token-endpoint response. Homer does not accept an ID token supplied by the browser.
+- **Username** for a newly created row: `preferred_username` if present; else email with `@` replaced by `_`; else `oidc-<sub>`. If that name is already taken by a different linked identity, the new row is named `oidc-<sub>` instead.
+- If the name matches an **unbound** local account, Homer does not create a session. The browser is redirected to **`callback_url`** with **`?oauth_link=`** and **`?oauth_account=`**. `POST /api/v4/auth/oauth2/link` with that token and the **local password** stores the binding. The account name is taken from the token, not from the client. After five wrong passwords the token is discarded.
+- When **`skip_auto_provision`** is false, the same page can create a **separate** user (`oauth_link_create=1`, body `{"token","create":true}`). That user is not the existing account. **`is_admin`** is set only from **`admin_groups`**.
+- **`link_by_email`** (default **false**): if `email_verified` is true, Homer may attach the identity to an existing **non-admin** user with the same email and an empty binding. Admin accounts are never matched by email.
+- An administrator can set **`oauth_issuer`** and **`oauth_subject`** on `POST`/`PATCH /api/v4/users` (both required, or both empty to clear). The pair must be unique.
 - **`admin_groups`** matching uses the **`group_claim`** list from userinfo. Values may be plain strings or objects with a **`name`** (or **`group_name`**) field; configure Authentik scope mappings so the claim you read actually contains the same strings as in **`admin_groups`** (including spaces). If login works but admin does not, inspect the raw userinfo JSON first. With **`log.level`** set to **`debug`**, the coordinator logs one line **`oauth2 admin group check`** (claim key, whether the claim exists, parsed groups, configured `admin_groups`, and `admin_match`) after each successful profile fetch when `admin_groups` is non-empty.
+
+**Upgrades:** rows created before this binding have empty `oauth_issuer` / `oauth_subject`. The next login does not enter those accounts by name. Users who know their Homer password link once. Auto-provisioned users (random password) need an administrator to set `iss` and `sub`, or they continue as a new user when provisioning is enabled. That new user does not inherit the old account.
 
 ### OAuth-only login (hide username/password)
 
@@ -391,10 +417,10 @@ For Azure, include **`User.Read`** in **`scopes`** (see sample JSON) so Graph ca
 
 ### Pre-provisioned OAuth users (`skip_auto_provision`)
 
-When **`skip_auto_provision`** is **`true`**, OAuth login succeeds only if the IdP user already exists in DuckDB (matched by **username** first, then **email**). No new row is created on login.
+When **`skip_auto_provision`** is **`true`**, OAuth login succeeds only if this **`iss` + `sub`** is already stored on a DuckDB user, or the user proves that account's password once. No new row is created.
 
 1. Sign in once as admin (before enabling OAuth-only, or via break-glass config).
-2. Create users in **Settings → Users**, or via **`POST /api/v4/users`**.
+2. Create users in **Settings → Users**, or via **`POST /api/v4/users`**, and set **`oauth_issuer`** and **`oauth_subject`** to the IdP `iss` and `sub`.
 3. Set **`skip_auto_provision: true`** on **`oauth2_provider`** and restart.
 
 Docker:
@@ -403,7 +429,7 @@ Docker:
 HOMER_COORDINATOR_OAUTH2_PROVIDER_SKIP_AUTO_PROVISION: "true"
 ```
 
-If the user is missing, the callback redirects with **`?oauth_error=no matching user and skip_auto_provision is true`**.
+If the identity is not linked and the IdP username does not match an unbound account, the callback redirects with **`?oauth_error=oauth identity is not linked to a Homer user`**. A username match redirects with **`?oauth_link=`** so the user can prove the local password. "Continue as a new user" is not offered.
 
 Combined Azure-only + no auto-provision:
 

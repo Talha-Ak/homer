@@ -80,14 +80,17 @@ type apiResponse struct {
 
 type searchPayload struct {
 	Filter struct {
-		ProtoType int    `json:"proto_type"`
-		EventType string `json:"event_type"`
-		Method    string `json:"method,omitempty"`
-		CallID    string `json:"call_id,omitempty"`
-		FromUser  string `json:"from_user,omitempty"`
-		ToUser    string `json:"to_user,omitempty"`
-		SrcIP     string `json:"src_ip,omitempty"`
-		DstIP     string `json:"dst_ip,omitempty"`
+		ProtoType    int    `json:"proto_type"`
+		EventType    string `json:"event_type"`
+		Method       string `json:"method,omitempty"`
+		CallID       string `json:"call_id,omitempty"`
+		CID          string `json:"cid,omitempty"`
+		FromUser     string `json:"from_user,omitempty"`
+		ToUser       string `json:"to_user,omitempty"`
+		ResponseCode string `json:"response_code,omitempty"`
+		UserAgent    string `json:"user_agent,omitempty"`
+		SrcIP        string `json:"src_ip,omitempty"`
+		DstIP        string `json:"dst_ip,omitempty"`
 	} `json:"filter"`
 	Param struct {
 		Limit   int    `json:"limit"`
@@ -135,11 +138,13 @@ func New(cfg *config.MCPConfig) (*Module, error) {
 	}
 	cfg.Mode = mode
 	cfg.HomerBaseURL = strings.TrimRight(baseURL, "/")
+	cfg.HomerAuthHeader = strings.TrimSpace(cfg.HomerAuthHeader)
 
 	m := &Module{
 		cfg: cfg,
 		httpClient: &http.Client{
-			Timeout: time.Duration(cfg.RequestTimeoutSec) * time.Second,
+			Timeout:       time.Duration(cfg.RequestTimeoutSec) * time.Second,
+			CheckRedirect: refuseCrossHostRedirect,
 		},
 		llm: NewLLMClient(&cfg.LLM),
 	}
@@ -437,11 +442,20 @@ func (m *Module) applyLLMFilters(
 	if v := strings.TrimSpace(llm.CallID); v != "" {
 		payload.Filter.CallID = v
 	}
+	if v := strings.TrimSpace(llm.CID); v != "" {
+		payload.Filter.CID = v
+	}
 	if v := strings.TrimSpace(llm.FromUser); v != "" {
 		payload.Filter.FromUser = v
 	}
 	if v := strings.TrimSpace(llm.ToUser); v != "" {
 		payload.Filter.ToUser = v
+	}
+	if v := strings.TrimSpace(llm.ResponseCode); v != "" {
+		payload.Filter.ResponseCode = v
+	}
+	if v := strings.TrimSpace(llm.UserAgent); v != "" {
+		payload.Filter.UserAgent = v
 	}
 
 	timeLabel, _ := regexNorm["time_range"].(string)
@@ -458,14 +472,17 @@ func (m *Module) applyLLMFilters(
 	payload.Param.Limit = clampLimit(limit, m.cfg.DefaultLimit, 1000)
 
 	normalized := map[string]any{
-		"query_text": queryText,
-		"method":     nullIfEmpty(payload.Filter.Method),
-		"time_range": timeLabel,
-		"src_ip":     nullIfEmpty(payload.Filter.SrcIP),
-		"dst_ip":     nullIfEmpty(payload.Filter.DstIP),
-		"call_id":    nullIfEmpty(payload.Filter.CallID),
-		"from_user":  nullIfEmpty(payload.Filter.FromUser),
-		"to_user":    nullIfEmpty(payload.Filter.ToUser),
+		"query_text":    queryText,
+		"method":        nullIfEmpty(payload.Filter.Method),
+		"time_range":    timeLabel,
+		"src_ip":        nullIfEmpty(payload.Filter.SrcIP),
+		"dst_ip":        nullIfEmpty(payload.Filter.DstIP),
+		"call_id":       nullIfEmpty(payload.Filter.CallID),
+		"cid":           nullIfEmpty(payload.Filter.CID),
+		"from_user":     nullIfEmpty(payload.Filter.FromUser),
+		"to_user":       nullIfEmpty(payload.Filter.ToUser),
+		"response_code": nullIfEmpty(payload.Filter.ResponseCode),
+		"user_agent":    nullIfEmpty(payload.Filter.UserAgent),
 	}
 	_ = nowMS
 	return payload, normalized
@@ -493,6 +510,20 @@ func mergeMeta(apiMeta map[string]any, p parserMeta) map[string]any {
 	return out
 }
 
+// refuseCrossHostRedirect stops http.Client from following a redirect to a
+// different host. Go's stdlib strips Authorization on a cross-host redirect
+// but NOT a custom header like homer_auth_header, so a static long-lived
+// secret would otherwise leak to whatever host a 3xx response points at.
+func refuseCrossHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if req.URL.Host != via[0].URL.Host {
+		return fmt.Errorf("refusing redirect from %s to a different host %s", via[0].URL.Host, req.URL.Host)
+	}
+	return nil
+}
+
 func (m *Module) postJSON(ctx context.Context, endpoint string, body any, out any) error {
 	token := strings.TrimSpace(m.cfg.HomerToken)
 	if token == "" {
@@ -509,7 +540,11 @@ func (m *Module) postJSON(ctx context.Context, endpoint string, body any, out an
 		return fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	if m.cfg.HomerAuthHeader != "" {
+		req.Header.Set(m.cfg.HomerAuthHeader, token)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
@@ -546,16 +581,22 @@ func (m *Module) buildStructuredPayload(queryText string, nowUTCUnixMS int64, li
 	payload.Filter.SrcIP = extractPattern(queryText, `(?:src|source)\s+ip[:=]?\s*([0-9.]+)`)
 	payload.Filter.DstIP = extractPattern(queryText, `(?:dst|destination)\s+ip[:=]?\s*([0-9.]+)`)
 	payload.Filter.CallID = extractPattern(queryText, `(?:call[_\s-]?id|session[_\s-]?id)[:=]?\s*([^\s,]+)`)
+	payload.Filter.CID = extractPattern(queryText, `\bcid\b[:=]?\s*([^\s,]+)`)
 	payload.Filter.FromUser = extractPattern(queryText, `(?:from[_\s-]?user|caller)[:=]?\s*([^\s,]+)`)
 	payload.Filter.ToUser = extractPattern(queryText, `(?:to[_\s-]?user|callee)[:=]?\s*([^\s,]+)`)
+	payload.Filter.ResponseCode = extractResponseCodes(queryText)
+	payload.Filter.UserAgent = extractUserAgent(queryText)
 
 	normalized := map[string]any{
-		"query_text": queryText,
-		"method":     nullIfEmpty(payload.Filter.Method),
-		"time_range": rangeLabel,
-		"src_ip":     nullIfEmpty(payload.Filter.SrcIP),
-		"dst_ip":     nullIfEmpty(payload.Filter.DstIP),
-		"call_id":    nullIfEmpty(payload.Filter.CallID),
+		"query_text":    queryText,
+		"method":        nullIfEmpty(payload.Filter.Method),
+		"time_range":    rangeLabel,
+		"src_ip":        nullIfEmpty(payload.Filter.SrcIP),
+		"dst_ip":        nullIfEmpty(payload.Filter.DstIP),
+		"call_id":       nullIfEmpty(payload.Filter.CallID),
+		"cid":           nullIfEmpty(payload.Filter.CID),
+		"response_code": nullIfEmpty(payload.Filter.ResponseCode),
+		"user_agent":    nullIfEmpty(payload.Filter.UserAgent),
 	}
 	return payload, normalized
 }
@@ -614,6 +655,64 @@ func extractPattern(queryText, pattern string) string {
 	return strings.TrimSpace(m[1])
 }
 
+// responseCodeKeywordFirst: TRIGGER WORD comes first, then the code(s).
+// Trigger words: reject/rejected, response(s), response code(s), resp
+// code(s), status (code(s)), sip code(s), error code(s) — optionally
+// followed by ":" or "=", then one or more standalone 3-digit codes
+// separated by ",", "or", "and", or ";". Trailing "s?" tolerates plurals
+// (e.g. "response codes 608, 486").
+var responseCodeKeywordFirst = regexp.MustCompile(
+	`(?i)(?:reject(?:ed)?(?:\s+with)?|responses?(?:\s+codes?)?|resp\s*codes?|status(?:\s+codes?)?|sip\s*codes?|error\s+codes?)` +
+		`[:=]?\s*(\b\d{3}\b(?:\s*(?:,|or|and|;)\s*\b\d{3}\b)*)`,
+)
+
+// responseCodeNumberFirst: the CODE(S) come first, then a trigger word.
+// Trigger words: response(s), busy, reject/rejected, error(s).
+var responseCodeNumberFirst = regexp.MustCompile(
+	`(?i)\b(\d{3}\b(?:\s*(?:,|or|and|;)\s*\b\d{3}\b)*)\s*(?:responses?|busy|reject(?:ed)?|errors?)\b`,
+)
+
+// threeDigitRun re-extracts every standalone 3-digit code from a raw
+// responseCodeKeywordFirst/responseCodeNumberFirst match.
+var threeDigitRun = regexp.MustCompile(`\b\d{3}\b`)
+
+// extractResponseCodes tries the keyword-first pattern, falls back to the
+// number-first pattern, then re-extracts every standalone 3-digit run from
+// whichever raw match it got and joins them with commas (matching the
+// Coordinator's ResponseCode convention). The \b...\b boundary on every
+// digit run prevents matching a partial substring of a longer number, e.g.
+// "response 5060" must not extract "506".
+func extractResponseCodes(queryText string) string {
+	m := responseCodeKeywordFirst.FindStringSubmatch(queryText)
+	if m == nil {
+		m = responseCodeNumberFirst.FindStringSubmatch(queryText)
+	}
+	if m == nil {
+		return ""
+	}
+	codes := threeDigitRun.FindAllString(m[1], -1)
+	return strings.Join(codes, ",")
+}
+
+// userAgentKeyword recognises an explicit trigger word ("user agent",
+// "device", "client", "ua", "involving"), optionally followed by a
+// connective ("is", "contains", ":", "="), then a QUOTED value. Quotes are
+// required — "client"/"device"/"involving" are common enough words that an
+// unquoted bare-word match would false-positive too often. The connective
+// is optional and un-anchored so "where user agent is 'X'" matches just as
+// well as "user agent 'X'" or "user agent: 'X'".
+var userAgentKeyword = regexp.MustCompile(
+	`(?i)(?:user[_\s-]?agent|user\s+agent|\bua\b|\bdevice\b|\bclient\b|\binvolving\b)` +
+		`(?:\s*(?:is|contains|=|:))?\s*["']([^"']+)["']`,
+)
+
+func extractUserAgent(text string) string {
+	if m := userAgentKeyword.FindStringSubmatch(text); m != nil {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
 func nullIfEmpty(v string) any {
 	if strings.TrimSpace(v) == "" {
 		return nil
@@ -641,20 +740,28 @@ func buildSQL(payload searchPayload) string {
 		parts = append(parts, fmt.Sprintf("method = '%s'", escapeSQL(payload.Filter.Method)))
 	}
 	if payload.Filter.CallID != "" {
-		callID := escapeSQL(payload.Filter.CallID)
-		parts = append(parts, fmt.Sprintf("(session_id LIKE '%%%s%%' OR cid LIKE '%%%s%%')", callID, callID))
+		parts = append(parts, mcpLikeAny([]string{"session_id", "cid"}, payload.Filter.CallID))
+	}
+	if payload.Filter.CID != "" {
+		parts = append(parts, mcpLikeAny([]string{"cid"}, payload.Filter.CID))
 	}
 	if payload.Filter.FromUser != "" {
-		parts = append(parts, fmt.Sprintf("caller LIKE '%%%s%%'", escapeSQL(payload.Filter.FromUser)))
+		parts = append(parts, mcpLikeAny([]string{"caller"}, payload.Filter.FromUser))
 	}
 	if payload.Filter.ToUser != "" {
-		parts = append(parts, fmt.Sprintf("callee LIKE '%%%s%%'", escapeSQL(payload.Filter.ToUser)))
+		parts = append(parts, mcpLikeAny([]string{"callee"}, payload.Filter.ToUser))
 	}
 	if payload.Filter.SrcIP != "" {
-		parts = append(parts, fmt.Sprintf("src_ip = '%s'", escapeSQL(payload.Filter.SrcIP)))
+		parts = append(parts, sqlvalidator.IPEqualsClause("src_ip", payload.Filter.SrcIP))
 	}
 	if payload.Filter.DstIP != "" {
-		parts = append(parts, fmt.Sprintf("dst_ip = '%s'", escapeSQL(payload.Filter.DstIP)))
+		parts = append(parts, sqlvalidator.IPEqualsClause("dst_ip", payload.Filter.DstIP))
+	}
+	if payload.Filter.ResponseCode != "" {
+		parts = append(parts, mcpEqualsAny("response_code", payload.Filter.ResponseCode))
+	}
+	if payload.Filter.UserAgent != "" {
+		parts = append(parts, mcpLikeAny([]string{"json_extract_string(data_extra, '$.user_agent')"}, payload.Filter.UserAgent))
 	}
 
 	limit := clampLimit(payload.Param.Limit, 100, 50000)
@@ -667,6 +774,76 @@ func buildSQL(payload searchPayload) string {
 
 func escapeSQL(v string) string {
 	return strings.ReplaceAll(v, "'", "''")
+}
+
+// mcpLikeAny builds substring LIKE clauses. Semicolon-separated tokens are
+// OR-ed so "110;112" does not embed ';' (rejected by validateSQL, #1008).
+func mcpLikeAny(columns []string, raw string) string {
+	tokens := strings.Split(raw, ";")
+	var values []string
+	for _, t := range tokens {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		values = append(values, t)
+		if len(values) >= 64 {
+			break
+		}
+	}
+	if len(values) == 0 || len(columns) == 0 {
+		return "TRUE"
+	}
+	var parts []string
+	for _, col := range columns {
+		for _, v := range values {
+			esc := escapeSQL(v)
+			parts = append(parts, fmt.Sprintf("%s LIKE '%%%s%%'", col, esc))
+		}
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
+}
+
+// mcpValueList splits raw on comma/semicolon/"or"/"and" into trimmed,
+// non-empty tokens, capped at 64 (same separator convention as mcpLikeAny,
+// #1008: embedded ';' must never reach validateSQL literally).
+func mcpValueList(raw string) []string {
+	re := regexp.MustCompile(`(?i)[,;]+|\s+(?:or|and)\s+`)
+	var out []string
+	for _, t := range re.Split(raw, -1) {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		out = append(out, t)
+		if len(out) >= 64 {
+			break
+		}
+	}
+	return out
+}
+
+// mcpEqualsAny builds an equality/IN clause for one real column across one
+// or more exact values, e.g. response_code IN ('608','486'). Unlike
+// mcpLikeAny (substring LIKE across multiple aliased columns for one
+// value), this targets one column with multiple exact values — correct for
+// a fixed-format status code, avoiding LIKE's accidental substring risk.
+func mcpEqualsAny(column, raw string) string {
+	values := mcpValueList(raw)
+	if len(values) == 0 {
+		return "TRUE"
+	}
+	if len(values) == 1 {
+		return fmt.Sprintf("%s = '%s'", column, escapeSQL(values[0]))
+	}
+	quoted := make([]string, len(values))
+	for i, v := range values {
+		quoted[i] = "'" + escapeSQL(v) + "'"
+	}
+	return fmt.Sprintf("%s IN (%s)", column, strings.Join(quoted, ", "))
 }
 
 func validateSQL(sql string) error {

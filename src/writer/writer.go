@@ -185,6 +185,9 @@ func New(ingestCfg *config.IngestConfig, storageCfg *config.StorageConfig, promC
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize script engine: %w", err)
 		}
+		// Workers share this engine. LuaEngine.Run serializes them: a
+		// lua.State cannot be entered from two goroutines, and script
+		// globals stay process-wide instead of being split per worker.
 		w.scriptEngine = scriptEngine
 		logger.Info("Writer: Lua scripting engine initialized")
 	}
@@ -260,19 +263,20 @@ func New(ingestCfg *config.IngestConfig, storageCfg *config.StorageConfig, promC
 
 	// Initialize DuckLake storage
 	duckCfg := ducklake.Config{
-		CatalogType:          ducklake.CatalogType(storageCfg.DuckLake.CatalogType),
-		CatalogPath:          storageCfg.DuckLake.CatalogPath,
-		DataPath:             storageCfg.DuckLake.DataPath,
-		LakeName:             storageCfg.DuckLake.LakeName,
-		BatchSize:            storageCfg.DuckLake.BatchSize,
-		FlushInterval:        time.Duration(storageCfg.DuckLake.FlushInterval) * time.Second,
-		SearchBuffer:         storageCfg.DuckLake.SearchBuffer,
-		ShardCount:           storageCfg.DuckLake.ShardCount,
-		FlushQueue:           storageCfg.DuckLake.FlushQueue,
-		DataInliningRowLimit: storageCfg.DuckLake.DataInliningRowLimit,
-		TuningThreads:        storageCfg.DuckLake.Tuning.Threads,
-		TuningMemoryLimit:    storageCfg.DuckLake.Tuning.MemoryLimit,
-		TuningTempDirectory:  storageCfg.DuckLake.Tuning.TempDirectory,
+		CatalogType:             ducklake.CatalogType(storageCfg.DuckLake.CatalogType),
+		CatalogPath:             storageCfg.DuckLake.CatalogPath,
+		DataPath:                storageCfg.DuckLake.DataPath,
+		LakeName:                storageCfg.DuckLake.LakeName,
+		BatchSize:               storageCfg.DuckLake.BatchSize,
+		FlushInterval:           time.Duration(storageCfg.DuckLake.FlushInterval) * time.Second,
+		SearchBuffer:            storageCfg.DuckLake.SearchBuffer,
+		ShardCount:              storageCfg.DuckLake.ShardCount,
+		FlushQueue:              storageCfg.DuckLake.FlushQueue,
+		DataInliningRowLimit:    storageCfg.DuckLake.DataInliningRowLimit,
+		TuningThreads:           storageCfg.DuckLake.Tuning.Threads,
+		TuningMemoryLimit:       storageCfg.DuckLake.Tuning.MemoryLimit,
+		TuningTempDirectory:     storageCfg.DuckLake.Tuning.TempDirectory,
+		TuningExternalFileCache: storageCfg.DuckLake.Tuning.ExternalFileCache,
 		// Writer path: take an exclusive catalog lock so a second writer process
 		// (e.g. a duplicate container) refuses to start instead of corrupting
 		// the SQLite catalog.
@@ -328,102 +332,11 @@ func (w *Writer) Start() error {
 		return fmt.Errorf("failed to start DuckLake manager: %w", err)
 	}
 	logger.Info("Writer: DuckLake storage started",
-		"catalog", w.storageConfig.DuckLake.CatalogPath,
+		"catalog", ducklake.CatalogDisplayPath(w.storageConfig.DuckLake.CatalogPath),
 		"data", w.storageConfig.DuckLake.DataPath)
 
-	// Start compaction service if enabled (on primary shard only — each shard
-	// has its own catalog, but compaction on the primary covers the main workload;
-	// for multi-shard compaction, a per-shard loop can be added later).
-	//
-	// When multi-volume storage_policy is active with a local volume (hot parquet),
-	// compaction is always enabled on the writer DuckLake manager — hot data
-	// accumulates small files and cannot be safely turned off for that mode.
-	// The compaction service is started unconditionally: when compaction is
-	// enabled it runs the full merge/expire/cleanup cycle, otherwise it runs a
-	// lightweight inline-flush-only loop so inlined-data backlog still drains
-	// (disabling inlining alone does not flush rows inlined earlier).
-	compactionEnable := w.storageConfig.DuckLake.Compaction.Enable || w.shouldAutoEnableCompactionForTieredHot()
-	{
-		compactionCfg := CompactionConfig{
-			Enable:                    compactionEnable,
-			CheckIntervalSec:          w.storageConfig.DuckLake.Compaction.CheckIntervalSec,
-			RetentionDays:             w.storageConfig.DuckLake.Compaction.RetentionDays,
-			RetentionDaysByTable:      w.storageConfig.DuckLake.Compaction.RetentionDaysByTable,
-			RetentionUnit:             w.storageConfig.DuckLake.Compaction.RetentionUnit,
-			SnapshotExpireIntervalSec: w.storageConfig.DuckLake.Compaction.SnapshotExpireIntervalSec,
-			MinAgeSec:                 w.storageConfig.DuckLake.Compaction.MinAgeSec,
-			MinFileSizeBytes:          w.storageConfig.DuckLake.Compaction.MinFileSizeBytes,
-			MaxFileSizeBytes:          w.storageConfig.DuckLake.Compaction.MaxFileSizeBytes,
-			MaxCompactedFiles:         w.storageConfig.DuckLake.Compaction.MaxCompactedFiles,
-			Engine:                    w.storageConfig.DuckLake.Compaction.Engine,
-			TargetFileSizeBytes:       w.storageConfig.DuckLake.Compaction.TargetFileSizeBytes,
-		}
-		if !w.storageConfig.DuckLake.Compaction.Enable && w.shouldAutoEnableCompactionForTieredHot() {
-			logger.Info("Writer: DuckLake compaction auto-enabled (tiered storage with local hot volume)",
-				"lake", w.ducklakeManager.GetLakeName())
-		}
-		if compactionCfg.CheckIntervalSec <= 0 {
-			compactionCfg.CheckIntervalSec = 3600 // default 1 hour
-		}
-		if compactionCfg.SnapshotExpireIntervalSec <= 0 {
-			compactionCfg.SnapshotExpireIntervalSec = 3600 // default 1 hour
-		}
-		if compactionCfg.MinAgeSec <= 0 {
-			// Short enough that a continuously busy writer still consolidates
-			// during the day: partitions are keyed by date, so an hour of quiet
-			// never arrives under steady ingest.
-			compactionCfg.MinAgeSec = defaultCompactionMinAgeSec
-		}
-		if compactionCfg.MaxCompactedFiles <= 0 {
-			// Unbounded merge rewrites every small parquet of a table in one
-			// CALL. 32 operations/cycle is a drain-vs-lock compromise
-			// (sipcapture/homer#945); peak memory is bounded by
-			// MaxFileSizeBytes and merge threads=1, not by this count.
-			compactionCfg.MaxCompactedFiles = defaultDuckDBMaxCompactedFiles
-		}
-		if compactionCfg.MaxFileSizeBytes <= 0 {
-			// Without max_file_size DuckLake defaults to target_file_size
-			// and will try to rewrite already-large files. Bound inputs so
-			// a merge group stays within memory_limit.
-			compactionCfg.MaxFileSizeBytes = defaultDuckDBMaxFileSizeBytes
-		}
-		var compactionS3 *CompactionS3Client
-		var compactionAzure *CompactionAzureClient
-		if ducklake.IsRemoteLakeDataPath(w.storageConfig.DuckLake.DataPath) {
-			s := w.storageConfig.DuckLake.S3
-			if ak := strings.TrimSpace(s.AccessKeyID); ak != "" {
-				compactionS3 = &CompactionS3Client{
-					Region:          s.Region,
-					AccessKeyID:     ak,
-					SecretAccessKey: s.SecretAccessKey,
-					Endpoint:        s.Endpoint,
-					UseSSL:          s.UseSSL,
-					URLStyle:        s.URLStyle,
-				}
-			}
-			az := w.storageConfig.DuckLake.Azure
-			if az.AccountName != "" || az.AccountKey != "" || az.ConnectionString != "" {
-				compactionAzure = &CompactionAzureClient{
-					AccountName:      az.AccountName,
-					AccountKey:       az.AccountKey,
-					ConnectionString: az.ConnectionString,
-					Endpoint:         az.Endpoint,
-				}
-			}
-		}
-		w.compactionService = NewCompactionService(
-			w.ducklakeManager.GetDB(),
-			w.ducklakeManager.GetLakeName(),
-			w.storageConfig.DuckLake.DataPath,
-			w.storageConfig.DuckLake.CatalogPath,
-			compactionCfg,
-			w.ducklakeManager,
-			compactionS3,
-			compactionAzure,
-		)
-		if err := w.compactionService.Start(); err != nil {
-			logger.Error(fmt.Sprintf("Writer: Failed to start compaction service: %v", err))
-		}
+	if err := w.startCompactionService(); err != nil {
+		logger.Error(fmt.Sprintf("Writer: Failed to start compaction service: %v", err))
 	}
 
 	// Start tiering service if storage policy is enabled
@@ -533,12 +446,21 @@ func (w *Writer) Stop() error {
 			w.tieredStorage.Stop()
 		}
 
-		// Stop script engine
+		if atomic.LoadUint32(&w.workersStarted) == 1 {
+			// The receivers are stopped and EnqueuePacket drops packets once
+			// stopped is set, so the queue only shrinks now. Each worker
+			// processes what is still queued, then exits.
+			logger.Info("Writer: stopping workers...", "queued", len(w.inputCh))
+			close(w.exitWorker)
+			w.wg.Wait()
+			logger.Info("Writer: workers stopped")
+		}
+
+		// The workers use the script engine and the remote logging clients
+		// up to their last packet, so close them only now.
 		if w.scriptEngine != nil {
 			w.scriptEngine.Close()
 		}
-
-		// Stop remote logging clients
 		if w.lokiClient != nil {
 			w.lokiClient.Close()
 		}
@@ -549,35 +471,18 @@ func (w *Writer) Stop() error {
 			w.lineprotoClient.Close()
 		}
 
-		if atomic.LoadUint32(&w.workersStarted) == 1 {
-			// Drain remaining packets from the queue before stopping workers.
-			// All receivers are stopped above, so no new packets will arrive.
-		drainLoop:
-			for {
-				select {
-				case <-w.inputCh:
-					// discard
-				default:
-					break drainLoop
-				}
-			}
-
-			logger.Info("Writer: stopping workers...")
-			close(w.exitWorker)
-			w.wg.Wait()
-			logger.Info("Writer: workers stopped")
-		}
-
 		if atomic.LoadUint32(&w.statsStarted) == 1 {
 			close(w.quit)
 		}
 
 		// Stop DuckLake storage
-		logger.Info("Writer: stopping DuckLake storage...")
-		if err := w.ducklakeManager.Stop(); err != nil {
-			logger.Error(fmt.Sprintf("Writer: Failed to stop DuckLake manager: %v", err))
+		if w.ducklakeManager != nil {
+			logger.Info("Writer: stopping DuckLake storage...")
+			if err := w.ducklakeManager.Stop(); err != nil {
+				logger.Error(fmt.Sprintf("Writer: Failed to stop DuckLake manager: %v", err))
+			}
+			logger.Info("Writer: DuckLake storage stopped")
 		}
-		logger.Info("Writer: DuckLake storage stopped")
 		logger.Info("Writer module stopped")
 	})
 	return nil
@@ -678,7 +583,9 @@ type pipelineProfile struct {
 	sampleCnt  uint64
 }
 
-// worker processes packets from the queue
+// worker processes packets from the queue. Stop closes exitWorker once the
+// receivers are stopped; the worker then processes what is still queued and
+// exits.
 func (w *Writer) worker() {
 	defer w.wg.Done()
 
@@ -688,10 +595,17 @@ func (w *Writer) worker() {
 	for {
 		select {
 		case <-w.exitWorker:
-			if lastProto != "" {
-				wm.flush(lastProto)
+			for {
+				select {
+				case msg := <-w.inputCh:
+					lastProto = w.handlePacket(msg, &wm, lastProto)
+				default:
+					if lastProto != "" {
+						wm.flush(lastProto)
+					}
+					return
+				}
 			}
-			return
 		case msg, ok := <-w.inputCh:
 			if !ok {
 				if lastProto != "" {
@@ -699,125 +613,131 @@ func (w *Writer) worker() {
 				}
 				return
 			}
+			lastProto = w.handlePacket(msg, &wm, lastProto)
+		}
+	}
+}
 
-			protocol := msg.protocol
-			if protocol == "" {
-				protocol = "unknown"
-			}
+// handlePacket decodes, scripts and stores one queued packet and returns its
+// protocol, which the worker passes back as lastProto for the next one.
+func (w *Writer) handlePacket(msg incomingPacket, wm *workerMetrics, lastProto string) string {
+	protocol := msg.protocol
+	if protocol == "" {
+		protocol = "unknown"
+	}
 
-			// Flush batched metrics on protocol change or interval.
-			if protocol != lastProto && lastProto != "" {
-				wm.flush(lastProto)
-			}
-			lastProto = protocol
+	// Flush batched metrics on protocol change or interval.
+	if protocol != lastProto && lastProto != "" {
+		wm.flush(lastProto)
+	}
 
-			wm.received++
-			wm.bytes += int64(len(msg.data))
-			wm.count++
+	wm.received++
+	wm.bytes += int64(len(msg.data))
+	wm.count++
 
-			sample := wm.count&63 == 0
+	sample := wm.count&63 == 0
 
-			hepPkt, err := w.decoder.Decode(msg.data)
-			if err != nil {
-				atomic.AddUint64(&w.stats.ErrCount, 1)
-				metrics.RecordHEPPacketFailed(protocol, "decode_error")
-				w.buffer.Put(msg.data[:cap(msg.data)])
-				if wm.count >= w.metricsFlushPackets {
-					wm.flush(protocol)
-				}
-				continue
-			}
+	hepPkt, err := w.decoder.Decode(msg.data)
+	if err != nil {
+		atomic.AddUint64(&w.stats.ErrCount, 1)
+		metrics.RecordHEPPacketFailed(protocol, "decode_error")
+		w.buffer.Put(msg.data[:cap(msg.data)])
+		if wm.count >= w.metricsFlushPackets {
+			wm.flush(protocol)
+		}
+		return protocol
+	}
 
-			if hepPkt.ProtoType == 0 {
-				atomic.AddUint64(&w.stats.DupCount, 1)
-				metrics.RecordHEPPacketFailed(protocol, "invalid_proto")
-				decoder.ReleaseHEP(hepPkt)
-				w.buffer.Put(msg.data[:cap(msg.data)])
-				if wm.count >= w.metricsFlushPackets {
-					wm.flush(protocol)
-				}
-				continue
-			}
+	if hepPkt.ProtoType == 0 {
+		atomic.AddUint64(&w.stats.DupCount, 1)
+		metrics.RecordHEPPacketFailed(protocol, "invalid_proto")
+		decoder.ReleaseHEP(hepPkt)
+		w.buffer.Put(msg.data[:cap(msg.data)])
+		if wm.count >= w.metricsFlushPackets {
+			wm.flush(protocol)
+		}
+		return protocol
+	}
 
-			// Run script engine if enabled
-			if w.scriptEngine != nil {
-				if err := w.scriptEngine.Run(hepPkt); err != nil {
-					logger.Debug(fmt.Sprintf("Writer: Script error: %v", err))
-				}
-				if hepPkt.ProtoType == 0 {
-					atomic.AddUint64(&w.stats.DupCount, 1)
-					metrics.RecordHEPPacketFailed(protocol, "script_discard")
-					decoder.ReleaseHEP(hepPkt)
-					w.buffer.Put(msg.data[:cap(msg.data)])
-					if wm.count >= w.metricsFlushPackets {
-						wm.flush(protocol)
-					}
-					continue
-				}
-			}
-
-			atomic.AddUint64(&w.stats.HEPCount, 1)
-			wm.processed++
-
-			// Live stream tap. Runs before the Loki/ES/DuckLake writes
-			// so subscribers see events at the same point the storage
-			// pipeline does, and so a slow WS client cannot back-
-			// pressure any of those writers (Publish is select+default
-			// on each subscriber's queue). No-op when broker is nil.
-			if w.broker != nil {
-				w.broker.Publish(hepstream.FromHEP(hepPkt))
-			}
-
-			// Process SIP metrics
-			if w.sipMetrics != nil {
-				w.processSIPMetrics(hepPkt)
-			}
-
-			// Send to remote logging backends
-			if w.lokiClient != nil {
-				if err := w.lokiClient.Send(hepPkt); err != nil {
-					logger.Debug(fmt.Sprintf("Writer: Loki send error: %v", err))
-				}
-			}
-			if w.elasticsearchClient != nil {
-				if err := w.elasticsearchClient.Send(hepPkt); err != nil {
-					logger.Debug(fmt.Sprintf("Writer: Elasticsearch send error: %v", err))
-				}
-			}
-			if w.lineprotoClient != nil {
-				if err := w.lineprotoClient.Send(hepPkt); err != nil {
-					logger.Debug(fmt.Sprintf("Writer: LineProto send error: %v", err))
-				}
-			}
-
-			var adapterStart int64
-			if sample {
-				adapterStart = time.Now().UnixNano()
-			}
-
-			// Write to DuckLake storage
-			if err := w.ducklakeManager.WriteHEP(hepPkt); err != nil {
-				logger.Debug(fmt.Sprintf("Writer: Failed to write HEP to DuckLake: %v", err))
-				metrics.RecordPipelineStageError(protocol, "ducklake_write", "write_error")
-			}
-
-			if sample {
-				adapterEnd := time.Now().UnixNano()
-				atomic.AddUint64(&w.profile.hepParseNs, uint64(hepPkt.HEPParseNs))
-				atomic.AddUint64(&w.profile.sipParseNs, uint64(hepPkt.SIPParseNs))
-				atomic.AddUint64(&w.profile.adapterNs, uint64(adapterEnd-adapterStart))
-				atomic.AddUint64(&w.profile.totalNs, uint64(hepPkt.HEPParseNs)+uint64(hepPkt.SIPParseNs)+uint64(adapterEnd-adapterStart))
-				atomic.AddUint64(&w.profile.sampleCnt, 1)
-			}
-
+	// Run script engine if enabled
+	if w.scriptEngine != nil {
+		if err := w.scriptEngine.Run(hepPkt); err != nil {
+			logger.Debug(fmt.Sprintf("Writer: Script error: %v", err))
+		}
+		if hepPkt.ProtoType == 0 {
+			atomic.AddUint64(&w.stats.DupCount, 1)
+			metrics.RecordHEPPacketFailed(protocol, "script_discard")
 			decoder.ReleaseHEP(hepPkt)
 			w.buffer.Put(msg.data[:cap(msg.data)])
-
 			if wm.count >= w.metricsFlushPackets {
 				wm.flush(protocol)
 			}
+			return protocol
 		}
 	}
+
+	atomic.AddUint64(&w.stats.HEPCount, 1)
+	wm.processed++
+
+	// Live stream tap. Runs before the Loki/ES/DuckLake writes
+	// so subscribers see events at the same point the storage
+	// pipeline does, and so a slow WS client cannot back-
+	// pressure any of those writers (Publish is select+default
+	// on each subscriber's queue). No-op when broker is nil.
+	if w.broker != nil {
+		w.broker.Publish(hepstream.FromHEP(hepPkt))
+	}
+
+	// Process SIP metrics
+	if w.sipMetrics != nil {
+		w.processSIPMetrics(hepPkt)
+	}
+
+	// Send to remote logging backends
+	if w.lokiClient != nil {
+		if err := w.lokiClient.Send(hepPkt); err != nil {
+			logger.Debug(fmt.Sprintf("Writer: Loki send error: %v", err))
+		}
+	}
+	if w.elasticsearchClient != nil {
+		if err := w.elasticsearchClient.Send(hepPkt); err != nil {
+			logger.Debug(fmt.Sprintf("Writer: Elasticsearch send error: %v", err))
+		}
+	}
+	if w.lineprotoClient != nil {
+		if err := w.lineprotoClient.Send(hepPkt); err != nil {
+			logger.Debug(fmt.Sprintf("Writer: LineProto send error: %v", err))
+		}
+	}
+
+	var adapterStart int64
+	if sample {
+		adapterStart = time.Now().UnixNano()
+	}
+
+	// Write to DuckLake storage
+	if err := w.ducklakeManager.WriteHEP(hepPkt); err != nil {
+		logger.Debug(fmt.Sprintf("Writer: Failed to write HEP to DuckLake: %v", err))
+		metrics.RecordPipelineStageError(protocol, "ducklake_write", "write_error")
+	}
+
+	if sample {
+		adapterEnd := time.Now().UnixNano()
+		atomic.AddUint64(&w.profile.hepParseNs, uint64(hepPkt.HEPParseNs))
+		atomic.AddUint64(&w.profile.sipParseNs, uint64(hepPkt.SIPParseNs))
+		atomic.AddUint64(&w.profile.adapterNs, uint64(adapterEnd-adapterStart))
+		atomic.AddUint64(&w.profile.totalNs, uint64(hepPkt.HEPParseNs)+uint64(hepPkt.SIPParseNs)+uint64(adapterEnd-adapterStart))
+		atomic.AddUint64(&w.profile.sampleCnt, 1)
+	}
+
+	decoder.ReleaseHEP(hepPkt)
+	w.buffer.Put(msg.data[:cap(msg.data)])
+
+	if wm.count >= w.metricsFlushPackets {
+		wm.flush(protocol)
+	}
+
+	return protocol
 }
 
 // processSIPMetrics processes SIP-specific metrics for the HEP packet
@@ -961,6 +881,91 @@ func (w *Writer) logStats() {
 	}
 }
 
+// startCompactionService maintains the primary shard. Tiered local storage
+// requires full compaction; other disabled configurations still drain inline data.
+func (w *Writer) startCompactionService() error {
+	storage := w.storageConfig.DuckLake
+	autoEnable := w.shouldAutoEnableCompactionForTieredHot()
+	cfg := compactionConfigFromStorage(storage.Compaction, storage.Compaction.Enable || autoEnable)
+	cfg.CatalogType = ducklake.CatalogType(storage.CatalogType)
+	cfg.Stateless = storage.Stateless
+	if !storage.Compaction.Enable && autoEnable {
+		logger.Info("Writer: DuckLake compaction auto-enabled (tiered storage with local hot volume)",
+			"lake", w.ducklakeManager.GetLakeName())
+	}
+	if cfg.CheckIntervalSec <= 0 {
+		cfg.CheckIntervalSec = 3600 // default 1 hour
+	}
+	if cfg.SnapshotExpireIntervalSec <= 0 {
+		cfg.SnapshotExpireIntervalSec = 3600 // default 1 hour
+	}
+	if cfg.MinAgeSec <= 0 {
+		// Short enough that a continuously busy writer still consolidates
+		// during the day: partitions are keyed by date, so an hour of quiet
+		// never arrives under steady ingest.
+		cfg.MinAgeSec = defaultCompactionMinAgeSec
+	}
+	if cfg.MaxCompactedFiles <= 0 {
+		// Unbounded merge rewrites every small parquet of a table in one
+		// CALL. 32 operations/cycle is a drain-vs-lock compromise
+		// (sipcapture/homer#945); peak memory is bounded by
+		// MaxFileSizeBytes and merge threads=1, not by this count.
+		cfg.MaxCompactedFiles = defaultDuckDBMaxCompactedFiles
+	}
+	if cfg.MaxFileSizeBytes <= 0 {
+		// Without max_file_size DuckLake defaults to target_file_size
+		// and will try to rewrite already-large files. Bound inputs so
+		// a merge group stays within memory_limit.
+		cfg.MaxFileSizeBytes = defaultDuckDBMaxFileSizeBytes
+	}
+	var compactionS3 *CompactionS3Client
+	var compactionAzure *CompactionAzureClient
+	if ducklake.IsRemoteLakeDataPath(storage.DataPath) {
+		s := storage.S3
+		if ak := strings.TrimSpace(s.AccessKeyID); ak != "" {
+			compactionS3 = &CompactionS3Client{
+				Region:          s.Region,
+				AccessKeyID:     ak,
+				SecretAccessKey: s.SecretAccessKey,
+				Endpoint:        s.Endpoint,
+				UseSSL:          s.UseSSL,
+				URLStyle:        s.URLStyle,
+			}
+		}
+		az := storage.Azure
+		if az.AccountName != "" || az.AccountKey != "" || az.ConnectionString != "" {
+			compactionAzure = &CompactionAzureClient{
+				AccountName:      az.AccountName,
+				AccountKey:       az.AccountKey,
+				ConnectionString: az.ConnectionString,
+				Endpoint:         az.Endpoint,
+			}
+		}
+	}
+	w.compactionService = NewCompactionService(
+		w.ducklakeManager.GetDB(),
+		w.ducklakeManager.GetLakeName(),
+		storage.DataPath,
+		w.ducklakeManager.GetCatalogPath(),
+		cfg,
+		w.ducklakeManager,
+		compactionS3,
+		compactionAzure,
+	)
+	if err := w.compactionService.UseMaintenanceDB(func() (*sql.DB, func() error, error) {
+		m, err := w.ducklakeManager.OpenMaintenanceDB(storage.Compaction.MemoryLimit)
+		if err != nil {
+			return nil, nil, err
+		}
+		return m.DB, m.Close, nil
+	}); err != nil {
+		logger.Warn("Writer: compaction runs on the shared writer DuckDB because its dedicated instance "+
+			"could not be opened; a fatal merge error will then affect ingest and search",
+			"error", err)
+	}
+	return w.compactionService.Start()
+}
+
 // startTieringService initializes and starts the tiering service
 func (w *Writer) startTieringService() error {
 	policy := w.storageConfig.DuckLake.StoragePolicy
@@ -992,16 +997,21 @@ func (w *Writer) startTieringService() error {
 
 	// Create tiered storage manager
 	tsmConfig := ducklake.TieredStorageConfig{
-		Enable:             policy.Enable,
-		Volumes:            volumes,
-		TTLMoveIntervalSec: policy.TTLMoveIntervalSec,
-		MoveFactor:         policy.MoveFactor,
-		ConcurrentMoves:    policy.ConcurrentMoves,
-		MoveOnStartup:      policy.MoveOnStartup,
-		MoveEngine:         policy.MoveEngine,
-		CatalogType:        ducklake.CatalogType(w.storageConfig.DuckLake.CatalogType),
-		CatalogPath:        w.storageConfig.DuckLake.CatalogPath,
-		CatalogLocker:      w.ducklakeManager,
+		Stateless:               w.storageConfig.DuckLake.Stateless,
+		Enable:                  policy.Enable,
+		Volumes:                 volumes,
+		TTLMoveIntervalSec:      policy.TTLMoveIntervalSec,
+		MoveFactor:              policy.MoveFactor,
+		ConcurrentMoves:         policy.ConcurrentMoves,
+		MoveOnStartup:           policy.MoveOnStartup,
+		MoveEngine:              policy.MoveEngine,
+		CatalogType:             ducklake.CatalogType(w.storageConfig.DuckLake.CatalogType),
+		CatalogPath:             w.storageConfig.DuckLake.CatalogPath,
+		CatalogLocker:           w.ducklakeManager,
+		TuningThreads:           w.storageConfig.DuckLake.Tuning.Threads,
+		TuningMemoryLimit:       w.storageConfig.DuckLake.Tuning.MemoryLimit,
+		TuningTempDirectory:     w.storageConfig.DuckLake.Tuning.TempDirectory,
+		TuningExternalFileCache: w.storageConfig.DuckLake.Tuning.ExternalFileCache,
 	}
 
 	tsm, err := ducklake.NewTieredStorageManager(tsmConfig)
@@ -1042,6 +1052,26 @@ func (w *Writer) startTieringService() error {
 	return nil
 }
 
+// compactionConfigFromStorage maps storage.ducklake.compaction onto the
+// compaction service config; defaults are applied by the caller.
+func compactionConfigFromStorage(c config.CompactionConfig, enable bool) CompactionConfig {
+	return CompactionConfig{
+		Enable:                    enable,
+		CheckIntervalSec:          c.CheckIntervalSec,
+		RetentionDays:             c.RetentionDays,
+		RetentionDaysByTable:      c.RetentionDaysByTable,
+		RetentionUnit:             c.RetentionUnit,
+		SnapshotExpireIntervalSec: c.SnapshotExpireIntervalSec,
+		MinAgeSec:                 c.MinAgeSec,
+		MinFileSizeBytes:          c.MinFileSizeBytes,
+		MaxFileSizeBytes:          c.MaxFileSizeBytes,
+		MaxCompactedFiles:         c.MaxCompactedFiles,
+		Engine:                    c.Engine,
+		TargetFileSizeBytes:       c.TargetFileSizeBytes,
+		MaxRowGroupBytes:          c.MaxRowGroupBytes,
+	}
+}
+
 // shouldAutoEnableCompactionForTieredHot reports whether DuckLake compaction must
 // stay on for the writer catalog: multi-volume storage_policy with at least one
 // local volume (hot parquet). In that mode hot data churns many small files;
@@ -1067,6 +1097,17 @@ func (w *Writer) GetDB() *sql.DB {
 		return w.ducklakeManager.GetDB()
 	}
 	return nil
+}
+
+// StorageInvalidated returns a channel that receives one error when a fatal
+// DuckDB error has invalidated the writer's instance, or nil without DuckLake
+// storage. Ingest and search on the instance cannot recover without a
+// restart.
+func (w *Writer) StorageInvalidated() <-chan error {
+	if w.ducklakeManager == nil {
+		return nil
+	}
+	return w.ducklakeManager.Invalidated()
 }
 
 // GetTieredQueryDB returns the TieredStorageManager DuckDB when multi-volume

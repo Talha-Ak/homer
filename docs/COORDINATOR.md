@@ -71,6 +71,7 @@ The Coordinator module provides REST API for frontend applications and orchestra
         "priority": 1
       }
     ],
+    "settings_db_type": "sqlite",
     "settings_db_path": "/var/lib/homer/homer_settings.duckdb",
     "transaction_view_max_opens": 3,
     "ip_alias_cache_ttl_sec": 30,
@@ -123,6 +124,7 @@ The Coordinator module provides REST API for frontend applications and orchestra
         "priority": 3
       }
     ],
+    "settings_db_type": "sqlite",
     "settings_db_path": "/var/lib/homer/homer_settings.duckdb",
     "jwt": {
       "secret": "your-jwt-secret-minimum-32-characters",
@@ -200,6 +202,7 @@ Authorization **code** flow (server exchanges `code`, loads userinfo, provisions
         "port": 50051
       }
     ],
+    "settings_db_type": "sqlite",
     "settings_db_path": "/var/lib/homer/homer_settings.duckdb",
     "jwt": {
       "secret": "your-jwt-secret",
@@ -248,8 +251,12 @@ Authorization **code** flow (server exchanges `code`, loads userinfo, provisions
 |-----------|------|---------|-------------|
 | `name` | string | - | Node identifier |
 | `host` | string | - | Node hostname or IP |
-| `port` | int | 50051 | Node FlightSQL port |
-| `use_tls` | bool | false | Use TLS for connection |
+| `port` | int | 50051 | Node Airport (`flight_server`) port; the node HTTP API used by `POST /query` is `port + 1` |
+| `flightsql_port` | int | 0 | Node FlightSQL port dialed by the coordinator FlightSQL proxy. `0` skips the node |
+| `use_tls` | bool | false | Use `wss` for the `/stream` WebSocket. Does not encrypt `POST /query`, `/health`, or FlightSQL |
+| `flightsql_tls` | bool | false | Dial `flightsql_port` over verified TLS ([FLIGHTSQL.md](FLIGHTSQL.md#tls)) |
+| `flightsql_ca_cert` | string | "" | PEM CA bundle for `flightsql_tls`. Empty uses the system trust store |
+| `flightsql_server_name` | string | "" | Name verified against the node certificate for `flightsql_tls`. Empty uses `host` |
 | `token` | string | "" | Authentication token for node |
 | `priority` | int | 1 | Query routing priority (lower = higher priority) |
 
@@ -311,6 +318,7 @@ Do not use the historical password `sipcapture`; bootstrap and password updates 
 | `admin_user` | string | "admin" | Admin username when **`type`** is **`internal`** (including when `type` is omitted and normalized to internal). |
 | `admin_password_hash` | string | "" | **SHA-256 hex** for bootstrap / **`--reset-admin-password`**, or **bcrypt** when set by the setup wizard. When empty on first bootstrap, the coordinator generates a random admin password and logs it once. API user password changes use bcrypt separately. |
 | `fallback_auth_type` | string | "" | If set to **`internal`** or **`ldap`**, password login tries this backend **after** the client-selected `type` fails (wrong password or backend unavailable). Must not be **`oauth`**. Empty disables the second attempt. |
+| `internal_position` | int | 0 | Order of the internal method in **`GET /auth/providers`**, compared with **`coordinator.ldap.position`** (default 1). The login UI lists password methods by ascending position and preselects the first; set this above `ldap.position` to make LDAP the default. |
 | `disable_password_login` | bool | false | If **`true`**, hide internal/LDAP from **`GET /auth/providers`** and return **403** on **`POST /auth/sessions`**. Use with OAuth2 for IdP-only login. Env: **`HOMER_COORDINATOR_AUTH_DISABLE_PASSWORD_LOGIN`**. |
 
 ### oauth2_provider
@@ -333,13 +341,29 @@ Single optional OAuth2 IdP object (`OAuthProviderConfig` in `src/config/config.g
 | `profile_url` | string | UserInfo / profile GET URL |
 | `scopes` | string[] | Optional; default `openid`, `email` |
 | `use_pkce` | bool | Public clients: set true; `client_secret` may be empty |
-| `callback_url` | string | Browser redirect after callback with `?token=` or `?oauth_error=` |
-| `skip_auto_provision` | bool | If true, user must pre-exist in DuckDB |
+| `callback_url` | string | Browser redirect after callback with `?token=`, `?oauth_link=`, or `?oauth_error=` |
+| `issuer` | string | OIDC `iss`. Used when userinfo and the ID token omit `iss` |
+| `link_by_email` | bool | Default false. Verified email may link a non-admin user with no binding. Never links `admin` |
+| `skip_auto_provision` | bool | If true, login requires an existing `iss`+`sub` link or a one-time local password proof. No new user is created |
 | `admin_groups` | string[] | Profile group claim values that grant admin JWT |
 | `group_claim` | string | JSON claim for groups (default `groups`) |
 | `auto_redirect` | bool | If true, UI may redirect immediately to this provider |
 
 The deprecated **`oauth2_providers`** array is still accepted at startup and migrated with a log warning; prefer **`oauth2_provider`**.
+
+### decoder_shark
+
+External tshark dissection for the Decode button. Off by default. Full setup, Docker, and the response fields are in [DECODER_SHARK.md](DECODER_SHARK.md).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `active` | bool | false | Pipe the message PCAP to tshark on `POST /api/v4/messages/decoded` |
+| `bin` | string | `/usr/bin/tshark` | tshark executable |
+| `param` | string | "" | Extra tshark arguments, split on whitespace |
+| `protocols` | string[] | empty | `proto_event` keys such as `1_call`. Empty matches every protocol |
+| `uid` | uint | 0 | With `gid`, drop privileges when the coordinator is root |
+| `gid` | uint | 0 | Group paired with `uid` |
+| `timeout_sec` | int | 15 | Kill tshark after this many seconds |
 
 ## API Endpoints
 
@@ -382,7 +406,7 @@ The deprecated **`oauth2_providers`** array is still accepted at startup and mig
 |--------|----------|-------------|
 | GET | `/api/v4/alerts` | List stored dashboard alerts (newest first) |
 | POST | `/api/v4/alerts` | Create alert (`title` or `message` required; optional `payload` JSON) |
-| DELETE | `/api/v4/alerts` | Delete all stored alerts |
+| DELETE | `/api/v4/alerts` | Delete all stored alerts (**admin**) |
 
 `payload.search` / `payload.homer_url` retain the query that fired so **Settings → Alerts** and the Alert widget can open dashboard search. See [ALERTS.md](./ALERTS.md).
 
@@ -547,9 +571,9 @@ See examples in the `examples/` directory:
 
 ## Security Considerations
 
-1. **JWT secret** — Set `coordinator.jwt.secret` (or `HOMER_COORDINATOR_JWT_SECRET`) to a strong random value in production. If omitted, Homer persists **`/.homer_jwt_secret`** beside `settings_db_path` and always enforces JWT on protected routes ([SECURITY.md](./SECURITY.md)).
+1. **JWT secret** — Set `coordinator.jwt.secret` (or `HOMER_COORDINATOR_JWT_SECRET`) to a strong random value in production. If omitted, or if it is one of the public placeholders `change-this-to-a-secure-random-string-in-production` or `change-me-in-production`, Homer persists **`.homer_jwt_secret`** beside `settings_db_path` and always enforces JWT on protected routes ([SECURITY.md](./SECURITY.md)).
 2. **Admin password** — Prefer bcrypt via Users API or wizard; explicit `admin_password_hash` (SHA-256 hex) for bootstrap and `--reset-admin-password`. No default cleartext password is injected when hash is omitted.
 3. **Statistics SQL** — `POST /api/v4/statistics/query` validates `rawquery` (same rules as `/api/v4/query`).
-4. **TLS** — Enable `use_tls` for node connections in production
+4. **TLS** — Coordinator → node `POST /query` is plaintext HTTP, so keep that hop on a trusted network. `use_tls` only covers the `/stream` WebSocket; use `flightsql_tls` for the FlightSQL proxy's node dial
 5. **Network** — Restrict coordinator access via firewall/reverse proxy
 6. **OAuth2** — Use HTTPS callback URLs in production

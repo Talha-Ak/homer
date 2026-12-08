@@ -182,7 +182,7 @@ homer --config-path /etc/homer/homer.json --log-level debug --syslog-disable
 | `--config-path <path>` | Path to config file or directory |
 | `--log-level <level>` | Log level: debug, info, warn, error, trace |
 | `--syslog-disable` | Disable syslog, use only stdout |
-| `--pid-file <path>` | PID file path (default: /var/run/homer-core.pid) |
+| `--pid-file <path>` | PID file path (default: /run/homer-core/homer-core.pid) |
 
 ### Search (via coordinator API)
 
@@ -306,6 +306,14 @@ homer wizard --profile node --output homer-node.json
 
 ## Configuration Examples
 
+Stateless deployment is opt-in: set top-level `"stateless": true` or
+`HOMER_STATELESS=true`. It requires PostgreSQL settings/catalogs, S3 or Azure
+capture storage, and explicit shared authentication secrets. Shared sessions,
+OAuth state, avatars, and exports are enabled only in this mode. Omitting the
+setting or setting it to `false` preserves local runtime state and persisted
+secret generation, including with PostgreSQL. See the
+[stateless deployment guide](docs/STATELESS_DEPLOYMENT.md) for configuration.
+
 See the `examples/` directory:
 
 | File | Description |
@@ -337,8 +345,9 @@ python3 -m venv .venv-docs && .venv-docs/bin/pip install -r docs-requirements.tx
 - [Compaction Setup](docs/COMPACTION_SETUP.md) - File compaction
 - [VQRTCP collector](docs/VQRTCP.md) - SIP QoS reports (`vqrtcpxr_stats`, QoS UI)
 - [SIPREC support](docs/SIPREC.md) - Signaling SRS (`hep_proto_1_siprec`)
+- [tshark decode](docs/DECODER_SHARK.md) - `coordinator.decoder_shark`, the HOMER 7 external dissector
 
 ## License
 Released under the [AGPL-3.0 License](LICENSE.md)
 
-> Copyright (C) 2025 QXIP BV
+> Copyright (C) 2010-2026 QXIP BV

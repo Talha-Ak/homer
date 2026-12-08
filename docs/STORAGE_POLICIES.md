@@ -145,7 +145,7 @@ Credential precedence (first match wins):
 
 #### CA certificate path on non-Docker deployments
 
-DuckDB's `azure` extension bundles a libcurl that only checks the RedHat-family CA bundle path (`/etc/pki/tls/certs/ca-bundle.crt`), which Debian/Ubuntu never creates — every HTTPS request over any Azure Blob endpoint (standard public cloud, Gov cloud, China cloud, or a custom `azure_endpoint`) then fails with `Problem with the SSL CA cert (path? access rights?)`, for any auth method (upstream: [duckdb/duckdb-azure#185](https://github.com/duckdb/duckdb-azure/issues/185)). Homer works around this automatically at startup, and the official Docker image bakes the fix into the image itself — but on a **bare Debian/Ubuntu host package, or `docker run` as a non-root user**, Homer may not have permission to create `/etc/pki/tls/certs`, and the workaround silently no-ops (a warning is logged). If Azure storage fails with the error above, create the symlink manually once, as root:
+DuckDB's `azure` extension bundles a libcurl that only checks the RedHat-family CA bundle path (`/etc/pki/tls/certs/ca-bundle.crt`), which Debian/Ubuntu never creates — every HTTPS request over any Azure Blob endpoint (standard public cloud, Gov cloud, China cloud, or a custom `azure_endpoint`) then fails with `Problem with the SSL CA cert (path? access rights?)`, for any auth method (upstream: [duckdb/duckdb-azure#185](https://github.com/duckdb/duckdb-azure/issues/185)). Homer works around this automatically at startup when it can write `/etc/pki`. The official Docker image and the deb/rpm postinstall create the symlink as root. A process that is already unprivileged (`docker run` as a non-root user, or a binary started by hand) cannot, and the workaround logs a warning and continues. If Azure storage then fails with the error above, create the symlink once, as root:
 
 ```bash
 mkdir -p /etc/pki/tls/certs
@@ -366,7 +366,9 @@ level=INFO msg="TieredStorageManager: Partition expired" table=hep_proto_1_call 
 level=INFO msg="TieringService: Tiering cycle completed" partitions_moved=0 partitions_expired=4
 ```
 
-Set `max_data_age_days: 0` on the final volume to keep data indefinitely (or rely on S3 lifecycle / writer `retention_days`).
+Set `max_data_age_days: 0` on the final volume to keep data indefinitely (an external bucket lifecycle rule - e.g. Glacier after 1 year - remains a valid, backend-native way to bound it instead).
+
+Do not rely on writer `retention_days` / `retention_days_by_table` to bound a tiered volume's growth - retention enforcement only ever runs against the writer's own hot lake and has no code path to a tiered volume at all, so those settings have no effect here regardless of value. If you want the final volume's data to actually expire, set its own `max_data_age_days` to a real positive number. That value then applies uniformly to every table on that volume - there is no per-table override for a tiered volume today, so a table's own `retention_days_by_table` entry stops being meaningful once its data reaches a tiered destination.
 
 ### Physical space reclaim
 
@@ -378,6 +380,8 @@ level=INFO msg="TieredStorageManager: Volume maintenance completed" volume=cold 
 ```
 
 Expired data disappears from S3 after the snapshot window passes (default 1 hour), not instantly at the moment of the expire DELETE.
+
+Azure cold volumes that authenticate with **Managed Identity** / `credential_chain` (no static account key) do not run `ducklake_cleanup_old_files` / `ducklake_delete_orphaned_files` through DuckDB. Those CALLs open every object through duckdb-azure, which rebuilds the IMDS token on every file and fails with `ChainedTokenCredential` / HTTP 429 once more than a handful of files are pending ([#1023](https://github.com/sipcapture/homer/issues/1023), [duckdb-azure#171](https://github.com/duckdb/duckdb-azure/issues/171)). Homer deletes those blobs with the cached Azure SDK client instead (same credential chain as native tier moves) and then updates the DuckLake catalog. Static `azure_account_key` / `azure_connection_string` volumes keep the DuckDB CALL path.
 
 ### Partition Movement Process
 
@@ -401,7 +405,8 @@ To copy parquet files *without* rewriting them through DuckDB (no catalog lock d
 - Original parquet files in hot storage are marked for deletion (GC removes them later)
 - If copy succeeds but delete fails, data exists in both places temporarily (no data loss)
 - A failed source delete is **not** reported as `Partition moved`; the tiering cycle logs `Partition copied, source delete pending` and does not increment `partitions_moved`
-- On the next tiering cycle, if cold already holds the partition, HOMER performs **delete-only** from hot (no duplicate cold copy)
+- On the next tiering cycle, if cold already holds the **complete** partition (`destination_rows == source_rows`), HOMER performs **delete-only** from hot (no duplicate cold copy)
+- If cold already holds a **partial** partition (`destination_rows != source_rows`), HOMER **does not** delete hot ([#1025](https://github.com/sipcapture/homer/issues/1025)). The cycle fails that partition and leaves the source untouched. Remove the incomplete cold partition for that date before retrying, so the next cycle can copy the full source.
 - Under high ingest load, use `concurrent_moves=1` to reduce SQLite catalog contention on the shared hot catalog
 - Tables in cold storage are created with `PARTITION BY (date)` for efficient queries
 
@@ -437,11 +442,18 @@ level=ERROR msg="TieringService: Failed to move partition" table=hep_proto_1_cal
 level=INFO msg="TieringService: Tiering cycle completed" duration=45.2s partitions_moved=0
 ```
 
-The next cycle retries delete-only when cold already contains the partition:
+The next cycle retries delete-only when cold already contains the **same number of rows** as hot:
 
 ```
 level=INFO msg="TieredStorageManager: Destination already has partition; retrying source delete only" table=hep_proto_1_call date=2026-01-10 rows=150000
 level=INFO msg="TieredStorageManager: Partition moved" table=hep_proto_1_call date=2026-01-10 rows=150000
+```
+
+If cold contains only a partial copy, the source is left in place:
+
+```
+level=ERROR msg="TieredStorageManager: Destination partition is incomplete; refusing source delete" table=hep_proto_1_call date=2026-01-10 source_rows=7293773 destination_rows=47046
+level=ERROR msg="TieringService: Failed to move partition" table=hep_proto_1_call date=2026-01-10 error="destination partition is incomplete: source_rows=7293773 destination_rows=47046"
 ```
 
 ## Migration from Non-Tiered Setup

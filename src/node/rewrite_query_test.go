@@ -2,6 +2,7 @@ package node
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -186,6 +187,177 @@ func TestTryBuildVolumeUnionSQL_aggregateQuery(t *testing.T) {
 	}
 }
 
+func TestTryBuildVolumeUnionSQL_rewritesEveryTable(t *testing.T) {
+	n := multiVolumeNode()
+	sqlIn := "SELECT c.sid FROM homer_lake.main.hep_proto_1_call c JOIN homer_lake.main.hep_proto_1_default d ON c.sid = d.sid"
+	out, ok := n.tryBuildVolumeUnionSQL(sqlIn)
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if strings.Contains(out, "homer_lake.main.") {
+		t.Fatalf("base catalog still referenced: %s", out)
+	}
+	for _, table := range []string{"hep_proto_1_call", "hep_proto_1_default"} {
+		if !strings.Contains(out, "homer_lake_hot.main."+table) || !strings.Contains(out, "homer_lake_cold.main."+table) {
+			t.Fatalf("expected hot+cold union for %s: %s", table, out)
+		}
+	}
+	if err := validateUserSQL(out); err != nil {
+		t.Fatalf("rewritten join rejected: %v\nsql: %s", err, out)
+	}
+}
+
+func TestTryBuildVolumeUnionSQL_rewritesUnionOfTwoTables(t *testing.T) {
+	n := multiVolumeNode()
+	sqlIn := "SELECT count(*) FROM homer_lake.main.hep_proto_1_call UNION ALL SELECT count(*) FROM homer_lake.main.hep_proto_1_registration"
+	out, ok := n.tryBuildVolumeUnionSQL(sqlIn)
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if strings.Contains(out, "homer_lake.main.") {
+		t.Fatalf("base catalog still referenced:\n%s", out)
+	}
+	for _, table := range []string{"hep_proto_1_call", "hep_proto_1_registration"} {
+		if !strings.Contains(out, "homer_lake_hot.main."+table) || !strings.Contains(out, "homer_lake_cold.main."+table) {
+			t.Fatalf("expected hot+cold union for %s:\n%s", table, out)
+		}
+	}
+}
+
+func TestTryBuildVolumeUnionSQL_rewritesTwoPartCatalogTable(t *testing.T) {
+	n := multiVolumeNode()
+	sqlIn := "SELECT * FROM homer_lake.main.hep_proto_1_call c JOIN homer_lake.vqrtcpxr_stats q ON 1=1"
+	out, ok := n.tryBuildVolumeUnionSQL(sqlIn)
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if strings.Contains(out, "homer_lake.vqrtcpxr_stats") || strings.Contains(out, "homer_lake.main.") {
+		t.Fatalf("base catalog still referenced:\n%s", out)
+	}
+	if !strings.Contains(out, "homer_lake_cold.vqrtcpxr_stats") || !strings.Contains(out, "homer_lake_hot.main.hep_proto_1_call") {
+		t.Fatalf("expected both tables rewritten:\n%s", out)
+	}
+}
+
+func TestTryBuildVolumeUnionSQL_leavesQuotedTableName(t *testing.T) {
+	n := multiVolumeNode()
+	sqlIn := "SELECT * FROM homer_lake.main.hep_proto_1_call WHERE payload = 'homer_lake.main.hep_proto_1_call'"
+	out, ok := n.tryBuildVolumeUnionSQL(sqlIn)
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if !strings.Contains(out, "'homer_lake.main.hep_proto_1_call'") {
+		t.Fatalf("quoted name was rewritten:\n%s", out)
+	}
+	if strings.Contains(out, "FROM homer_lake.main.") {
+		t.Fatalf("FROM still uses the base catalog:\n%s", out)
+	}
+}
+
+func TestTryBuildVolumeUnionSQL_columnQualifierKeepsAlias(t *testing.T) {
+	n := multiVolumeNode()
+	out, ok := n.tryBuildVolumeUnionSQL("SELECT homer_lake.main.hep_proto_1_call.sid FROM homer_lake.main.hep_proto_1_call")
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if !strings.Contains(out, ") AS hep_proto_1_call).sid") {
+		t.Fatalf("column qualifier lost its table alias:\n%s", out)
+	}
+}
+
+func TestTryBuildVolumeUnionSQL_abortsWhenOneTableMissing(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"ATTACH ':memory:' AS homer_lake_hot",
+		"ATTACH ':memory:' AS homer_lake_cold",
+		"CREATE TABLE homer_lake_hot.main.hep_proto_1_call (sid VARCHAR)",
+		"CREATE TABLE homer_lake_cold.main.hep_proto_1_call (sid VARCHAR)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	n := multiVolumeNode()
+	n.tieredQueryDB = db
+	sqlIn := "SELECT c.sid FROM homer_lake.main.hep_proto_1_call c JOIN homer_lake.main.hep_proto_1_default d ON c.sid = d.sid"
+	if _, ok := n.tryBuildVolumeUnionSQL(sqlIn); ok {
+		t.Fatal("join must not be partially rewritten when one table is absent from every volume")
+	}
+}
+
+func TestTieredTableExistsBindsNames(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"ATTACH ':memory:' AS homer_lake_hot",
+		"CREATE TABLE homer_lake_hot.main.hep_proto_1_call (sid VARCHAR)",
+		`CREATE TABLE homer_lake_hot.main."odd'name" (sid VARCHAR)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	if !tieredTableExists(db, "homer_lake_hot", "hep_proto_1_call") {
+		t.Fatal("expected hep_proto_1_call")
+	}
+	if !tieredTableExists(db, "homer_lake_hot", "odd'name") {
+		t.Fatal("expected quoted table name to match as a bound value")
+	}
+	if tieredTableExists(db, "homer_lake_hot", "hep_proto_1_call' OR '1'='1") {
+		t.Fatal("injected fragment must not match a table")
+	}
+	if tieredTableExists(db, "homer_lake_cold", "hep_proto_1_call") {
+		t.Fatal("wrong catalog must not match")
+	}
+}
+
+func TestLakeTableFQNStopsAtCR(t *testing.T) {
+	got := scanLakeTableRefs("SELECT * FROM homer_lake.main.hep_proto_1_call\rWHERE 1=1", "homer_lake")
+	if len(got) != 1 || !got[0].main || got[0].name != "hep_proto_1_call" {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestColdTieredWarnOnce(t *testing.T) {
+	n := multiVolumeNode()
+	n.tieredQueryDB = new(sql.DB)
+	errSame := errors.New(`Binder Error: Catalog "homer_lake" does not exist!`)
+	n.warnColdTieredQuery(errSame)
+	n.warnColdTieredQuery(errSame)
+	n.coldTierWarnMu.Lock()
+	got := n.coldTierWarn
+	n.coldTierWarnMu.Unlock()
+	if got != errSame.Error() {
+		t.Fatalf("stored warning = %q", got)
+	}
+	n.noteColdTieredQueryOK()
+	n.coldTierWarnMu.Lock()
+	got = n.coldTierWarn
+	n.coldTierWarnMu.Unlock()
+	if got != "" {
+		t.Fatalf("success should clear the warning, got %q", got)
+	}
+	other := errors.New("Binder Error: Catalog \"other\" does not exist!")
+	n.warnColdTieredQuery(other)
+	n.coldTierWarnMu.Lock()
+	got = n.coldTierWarn
+	n.coldTierWarnMu.Unlock()
+	if got != other.Error() {
+		t.Fatalf("new error should replace the warning, got %q", got)
+	}
+}
+
 func TestTryBuildVolumeUnionSQL_preservesExplicitAlias(t *testing.T) {
 	n := multiVolumeNode()
 	sqlIn := "SELECT t.sid FROM homer_lake.main.hep_proto_1_call t WHERE 1=1"
@@ -330,6 +502,45 @@ func TestTryBuildVolumeUnionSQL_executesOnDuckDB(t *testing.T) {
 		}
 	})
 
+	t.Run("two tables both span hot and cold", func(t *testing.T) {
+		for _, stmt := range []string{
+			"CREATE TABLE homer_lake_hot.main.hep_proto_1_registration (uuid VARCHAR, date DATE, timestamp TIMESTAMP, sid VARCHAR)",
+			"CREATE TABLE homer_lake_cold.main.hep_proto_1_registration (uuid VARCHAR, date DATE, timestamp TIMESTAMP, sid VARCHAR)",
+			"INSERT INTO homer_lake_cold.main.hep_proto_1_registration VALUES ('r1', DATE '2026-07-12', TIMESTAMP '2026-07-12 09:00:00', 'z')",
+		} {
+			if _, err := db.Exec(stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sqlIn := "SELECT count(*) AS n FROM homer_lake.main.hep_proto_1_default UNION ALL SELECT count(*) AS n FROM homer_lake.main.hep_proto_1_registration"
+		out, ok := n.tryBuildVolumeUnionSQL(sqlIn)
+		if !ok {
+			t.Fatal("expected ok")
+		}
+		if strings.Contains(out, "homer_lake.main.") {
+			t.Fatalf("base catalog still referenced:\n%s", out)
+		}
+		rows, err := db.Query(out)
+		if err != nil {
+			t.Fatalf("query failed: %v\nsql: %s", err, out)
+		}
+		defer rows.Close()
+		var counts []int
+		for rows.Next() {
+			var n int
+			if err := rows.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			counts = append(counts, n)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(counts) != 2 || counts[0] != 3 || counts[1] != 1 {
+			t.Fatalf("expected counts [3 1], got %v\nsql: %s", counts, out)
+		}
+	})
+
 	t.Run("missing table on cold is skipped", func(t *testing.T) {
 		if _, err := db.Exec("CREATE TABLE homer_lake_hot.main.hep_proto_1_call (uuid VARCHAR, date DATE, timestamp TIMESTAMP, sid VARCHAR)"); err != nil {
 			t.Fatal(err)
@@ -345,6 +556,46 @@ func TestTryBuildVolumeUnionSQL_executesOnDuckDB(t *testing.T) {
 			t.Fatalf("expected 0 rows, got %d", got)
 		}
 	})
+}
+
+func TestTryBuildVolumeUnionSQL_legacyHotUsesAttachedBaseCatalog(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"ATTACH ':memory:' AS homer_lake",
+		"ATTACH ':memory:' AS homer_lake_cold",
+		"CREATE TABLE homer_lake.main.hep_proto_1_call (uuid VARCHAR)",
+		"CREATE TABLE homer_lake_cold.main.hep_proto_1_call (uuid VARCHAR)",
+		"INSERT INTO homer_lake.main.hep_proto_1_call VALUES ('hot')",
+		"INSERT INTO homer_lake_cold.main.hep_proto_1_call VALUES ('cold')",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+	n := multiVolumeNode()
+	n.tieredQueryDB = db
+	out, ok := n.tryBuildVolumeUnionSQL("SELECT count(*) FROM homer_lake.main.hep_proto_1_call")
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if strings.Contains(out, "homer_lake_hot") {
+		t.Fatalf("hot branch must use the attached legacy catalog:\n%s", out)
+	}
+	if !strings.Contains(out, "FROM homer_lake.main.hep_proto_1_call") || !strings.Contains(out, "homer_lake_cold.main.hep_proto_1_call") {
+		t.Fatalf("expected legacy hot plus cold:\n%s", out)
+	}
+	var got int
+	if err := db.QueryRow(out).Scan(&got); err != nil {
+		t.Fatalf("query failed: %v\nsql: %s", err, out)
+	}
+	if got != 2 {
+		t.Fatalf("expected hot+cold rows, got %d\nsql: %s", got, out)
+	}
 }
 
 func TestSortMergedRowsForQueryOrder(t *testing.T) {
@@ -388,7 +639,10 @@ func TestExtractSQLLimit(t *testing.T) {
 func defaultMemoryUnionNode() *Node {
 	return &Node{
 		config: &config.NodeConfig{
-			DuckLake: config.DuckLakeConfig{LakeName: "homer_lake"},
+			DuckLake: config.DuckLakeConfig{
+				LakeName:     "homer_lake",
+				SearchBuffer: true,
+			},
 		},
 		sharedDB: new(sql.DB),
 		volumes: []VolumeInfo{
@@ -479,6 +733,73 @@ func TestShouldSplitLakeAndMemThresholdAndFallback(t *testing.T) {
 	orderBy, limit, base = extractOrderLimit(customOrderSQL)
 	if shouldSplitLakeAndMem(customOrderSQL, base, orderBy, limit) {
 		t.Fatal("expected fallback to legacy single-UNION path for custom ORDER BY")
+	}
+}
+
+func TestPlanSharedSelect_filteredHourKeepsLakeTopN(t *testing.T) {
+	n := defaultMemoryUnionNode()
+	sqlIn := "SELECT * FROM homer_lake.main.hep_proto_1_registration WHERE timestamp >= (to_timestamp(1790164809722 / 1000.0) AT TIME ZONE 'UTC') AND timestamp <= (to_timestamp(1790168409722 / 1000.0) AT TIME ZONE 'UTC') AND dst_ip = '192.168.3.5' ORDER BY timestamp DESC LIMIT 50"
+	plan, merge, timeSlice := n.planSharedSelect(sqlIn)
+	if !merge || timeSlice {
+		t.Fatalf("filtered 1h search must merge lake and buffer without time-slicing, merge=%v timeSlice=%v", merge, timeSlice)
+	}
+	if plan.mode != "split_lake_and_mem" {
+		t.Fatalf("mode=%q", plan.mode)
+	}
+	if strings.Contains(plan.lakeSQL, "UNION ALL") || !strings.Contains(plan.lakeSQL, "ORDER BY timestamp DESC") || !strings.Contains(plan.lakeSQL, "LIMIT 50") {
+		t.Fatalf("lake SQL must keep ORDER BY LIMIT and must not union buffers: %s", plan.lakeSQL)
+	}
+	if !strings.Contains(plan.memSQL, "mem_hep_proto_1_registration_a") || !strings.Contains(plan.memSQL, "LIMIT 50") {
+		t.Fatalf("mem SQL: %s", plan.memSQL)
+	}
+}
+
+func TestPlanSharedSelect_narrowStreamLimitMergesWithoutUnion(t *testing.T) {
+	n := defaultMemoryUnionNode()
+	sqlIn := "SELECT uuid, timestamp FROM homer_lake.main.hep_proto_1_registration WHERE timestamp >= (to_timestamp(1790164809722 / 1000.0) AT TIME ZONE 'UTC') AND timestamp <= (to_timestamp(1790168409722 / 1000.0) AT TIME ZONE 'UTC') AND dst_ip = '192.168.3.5' LIMIT 50"
+	plan, merge, timeSlice := n.planSharedSelect(sqlIn)
+	if !merge || timeSlice {
+		t.Fatalf("narrow LIMIT without ORDER BY must merge, not time-slice: merge=%v timeSlice=%v mode=%s", merge, timeSlice, plan.mode)
+	}
+	if strings.Contains(plan.lakeSQL, "UNION ALL") || !strings.Contains(plan.lakeSQL, "LIMIT 50") {
+		t.Fatalf("lake SQL: %s", plan.lakeSQL)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(plan.lakeSQL), "SELECT uuid, timestamp") {
+		t.Fatalf("narrow projection must stay on the lake query: %s", plan.lakeSQL)
+	}
+}
+
+func TestPlanSharedSelect_searchBufferOffIsLakeOnly(t *testing.T) {
+	n := defaultMemoryUnionNode()
+	n.config.DuckLake.SearchBuffer = false
+	sqlIn := searchSQLWithRange(1_700_000_000_000, 1_700_003_600_000)
+	plan, merge, timeSlice := n.planSharedSelect(sqlIn)
+	if merge || timeSlice || plan.mode != "no_mem_union" {
+		t.Fatalf("search_buffer=false must skip buffers, mode=%s merge=%v timeSlice=%v", plan.mode, merge, timeSlice)
+	}
+	if strings.Contains(plan.lakeSQL, "mem_hep") || strings.Contains(plan.combinedSQL, "UNION ALL") {
+		t.Fatalf("lake-only plan still mentions buffers: %+v", plan)
+	}
+}
+
+func TestPlanSharedSelect_longUnfilteredStillTimeSlices(t *testing.T) {
+	n := defaultMemoryUnionNode()
+	sqlIn := searchSQLWithRange(1_700_000_000_000, 1_700_007_500_000)
+	_, merge, timeSlice := n.planSharedSelect(sqlIn)
+	if !merge || !timeSlice {
+		t.Fatalf("long unfiltered SELECT * must still time-slice, merge=%v timeSlice=%v", merge, timeSlice)
+	}
+}
+
+func TestPlanSharedSelect_aggregateStaysSingleUnion(t *testing.T) {
+	n := defaultMemoryUnionNode()
+	sqlIn := "SELECT count(*) FROM homer_lake.main.hep_proto_1_default WHERE date = DATE '2026-07-12'"
+	plan, merge, timeSlice := n.planSharedSelect(sqlIn)
+	if merge || timeSlice || plan.mode != "single_union" {
+		t.Fatalf("aggregate must stay a single union, mode=%s merge=%v timeSlice=%v", plan.mode, merge, timeSlice)
+	}
+	if strings.Count(plan.combinedSQL, "count(*)") != 1 {
+		t.Fatalf("combined SQL: %s", plan.combinedSQL)
 	}
 }
 
@@ -612,15 +933,25 @@ func TestValidateUserSQL_KeywordsInLiterals(t *testing.T) {
 func TestPrepareFlightSQLDataSQLUsesThresholdDecision(t *testing.T) {
 	n := defaultMemoryUnionNode()
 
-	smallRangeSQL := searchSQLWithRange(1_700_000_000_000, 1_700_003_000_000)
-	gotSmall := n.prepareFlightSQLDataSQL(smallRangeSQL)
-	if !strings.Contains(gotSmall, "mem_hep_proto_1_call_a") {
-		t.Fatalf("expected mem union for <=1h in FlightSQL rewrite, got: %s", gotSmall)
+	// FlightSQL prepares one statement, so a top-N search stays on the lake
+	// query. An outer UNION ALL with the memory buffers would drop DuckLake's
+	// LIMIT early-stop. The HTTP /query path merges buffer rows in Go.
+	for _, sql := range []string{
+		searchSQLWithRange(1_700_000_000_000, 1_700_003_000_000),
+		searchSQLWithRange(1_700_000_000_000, 1_700_007_500_000),
+	} {
+		got := n.prepareFlightSQLDataSQL(sql)
+		if strings.Contains(got, "mem_hep_proto_1_call_a") || strings.Contains(got, "UNION ALL") {
+			t.Fatalf("expected lake-only top-N for FlightSQL, got: %s", got)
+		}
+		if !strings.Contains(got, "ORDER BY timestamp DESC") || !strings.Contains(got, "LIMIT 50") {
+			t.Fatalf("expected ORDER BY and LIMIT to stay on the lake query, got: %s", got)
+		}
 	}
 
-	largeRangeSQL := searchSQLWithRange(1_700_000_000_000, 1_700_007_500_000)
-	gotLarge := n.prepareFlightSQLDataSQL(largeRangeSQL)
-	if strings.Contains(gotLarge, "mem_hep_proto_1_call_a") || strings.Contains(gotLarge, "mem_hep_proto_1_call_b") {
-		t.Fatalf("expected no mem union SQL for >1h in FlightSQL rewrite, got: %s", gotLarge)
+	agg := "SELECT count(*) FROM homer_lake.main.hep_proto_1_call WHERE date = DATE '2026-07-12'"
+	gotAgg := n.prepareFlightSQLDataSQL(agg)
+	if !strings.Contains(gotAgg, "mem_hep_proto_1_call_a") || strings.Count(gotAgg, "count(*)") != 1 {
+		t.Fatalf("expected a single aggregate over lake+buffers, got: %s", gotAgg)
 	}
 }

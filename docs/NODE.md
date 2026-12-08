@@ -127,6 +127,12 @@ The Node module exposes **DuckDB Airport** on `flight_server` (Arrow Flight with
 
 See [FLIGHTSQL.md](FLIGHTSQL.md) for Grafana setup and coordinator proxy (`coordinator.flightsql_server`, default port **32010**).
 
+### duckdb_sandbox
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `duckdb_sandbox` | bool | true | After the lake is attached, turn off DuckDB external access on the node's query DuckDB. Only volume paths, catalog files and the spill directory stay reachable. In all-in-one mode it also moves reads off the writer DuckDB; `search_buffer` rows are copied in per search. Env: `HOMER_NODE_DUCKDB_SANDBOX`. See [SECURITY.md](SECURITY.md#node-duckdb-sandbox). |
+
 ### ducklake
 
 | Parameter | Type | Description |
@@ -201,7 +207,7 @@ The node process also listens for HTTP on **`flight_server.port + 1`** (default 
 | Endpoint | Auth | Notes |
 |----------|------|--------|
 | `POST /query` | Bearer when `auth_token` set (required on non-loopback after auto-token) | Body `{"sql":"…"}`; SQL must pass `ValidateRawSQL` |
-| `POST /vacuum` | Same Bearer as `/query` | DuckLake maintenance |
+| `POST /vacuum` | Same Bearer as `/query` | DuckLake maintenance. `expire_older_than` is a duration (`1 hour`, `7 days`, or Go `1h`); anything else is **400** and is not interpolated into SQL |
 | `GET /health` | None | Liveness probe |
 | `GET /stream` | None (private network) | Live HEP WebSocket — see [HEP_STREAM.md](HEP_STREAM.md) |
 
@@ -340,5 +346,5 @@ See examples in the `examples/` directory:
 
 - `homer-node.json` - Node only (read-only)
 - `homer-writer.json` - Ingest + Storage + Node (combined)
-- `homer-writer-rustfs.json` - Ingest + Storage + Node with S3 (RustFS/MinIO)
+- `homer-writer-rustfs.json` - Ingest + Storage + Node with S3 (RustFS/MinIO); cold is left at `max_data_age_days: 0` intentionally for this local demo - see [RETENTION.md](RETENTION.md) for what that value means on a tiered volume
 - `homer.json` - All-in-one (Ingest + Storage + Node + Coordinator)

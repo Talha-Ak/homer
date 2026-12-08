@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -106,7 +107,7 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				"uuid", "timestamp", "session_id", "caller", "callee",
 				"src_ip", "dst_ip", "src_port", "dst_port",
 				"method", "response_code", "cseq_method",
-				"protocol", "node_id", "cid", "payload", "data_extra",
+				"protocol", "node_id", "cid", "payload", "data_extra", "isup_body",
 			},
 			CreateSQL: `
 				uuid VARCHAR,
@@ -126,12 +127,13 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				node_id VARCHAR,
 				cid VARCHAR,
 				payload VARCHAR,
-				data_extra JSON
+				data_extra JSON,
+				isup_body BLOB
 			`,
 			InsertSQL: `(uuid, date, timestamp, session_id, caller, callee, src_ip, dst_ip,
 				src_port, dst_port, method, response_code, cseq_method,
-				protocol, node_id, cid, payload, data_extra)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON)`,
+				protocol, node_id, cid, payload, data_extra, isup_body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON, ?)`,
 		},
 
 		// SIP Registration - REGISTER
@@ -144,7 +146,7 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				"aor", "contact", "expires", "user_agent",
 				"src_ip", "dst_ip", "src_port", "dst_port",
 				"method", "response_code",
-				"protocol", "node_id", "payload", "data_extra",
+				"protocol", "node_id", "payload", "data_extra", "isup_body",
 			},
 			CreateSQL: `
 				uuid VARCHAR,
@@ -164,12 +166,13 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				protocol UINTEGER,
 				node_id VARCHAR,
 				payload VARCHAR,
-				data_extra JSON
+				data_extra JSON,
+				isup_body BLOB
 			`,
 			InsertSQL: `(uuid, date, timestamp, session_id, aor, contact, expires, user_agent,
 				src_ip, dst_ip, src_port, dst_port, method, response_code,
-				protocol, node_id, payload, data_extra)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON)`,
+				protocol, node_id, payload, data_extra, isup_body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON, ?)`,
 		},
 
 		// SIPREC - signaling from in-process SRS
@@ -181,7 +184,7 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				"uuid", "timestamp", "session_id", "caller", "callee",
 				"src_ip", "dst_ip", "src_port", "dst_port",
 				"method", "response_code", "cseq_method",
-				"protocol", "node_id", "cid", "payload", "data_extra",
+				"protocol", "node_id", "cid", "payload", "data_extra", "isup_body",
 			},
 			CreateSQL: `
 				uuid VARCHAR,
@@ -201,12 +204,13 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				node_id VARCHAR,
 				cid VARCHAR,
 				payload VARCHAR,
-				data_extra JSON
+				data_extra JSON,
+				isup_body BLOB
 			`,
 			InsertSQL: `(uuid, date, timestamp, session_id, caller, callee, src_ip, dst_ip,
 				src_port, dst_port, method, response_code, cseq_method,
-				protocol, node_id, cid, payload, data_extra)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON)`,
+				protocol, node_id, cid, payload, data_extra, isup_body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON, ?)`,
 		},
 
 		// SIP Default - OPTIONS, NOTIFY, SUBSCRIBE, PUBLISH, MESSAGE
@@ -218,7 +222,7 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				"uuid", "timestamp", "session_id",
 				"src_ip", "dst_ip", "src_port", "dst_port",
 				"method", "response_code",
-				"protocol", "node_id", "cid", "payload", "data_extra",
+				"protocol", "node_id", "cid", "payload", "data_extra", "isup_body",
 			},
 			CreateSQL: `
 				uuid VARCHAR,
@@ -235,12 +239,13 @@ func GetTableSchemas() map[TableKey]*TableSchema {
 				node_id VARCHAR,
 				cid VARCHAR,
 				payload VARCHAR,
-				data_extra JSON
+				data_extra JSON,
+				isup_body BLOB
 			`,
 			InsertSQL: `(uuid, date, timestamp, session_id, src_ip, dst_ip,
 				src_port, dst_port, method, response_code,
-				protocol, node_id, cid, payload, data_extra)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON)`,
+				protocol, node_id, cid, payload, data_extra, isup_body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::JSON, ?)`,
 		},
 
 		// RTCP JSON - reports with stats
@@ -455,22 +460,33 @@ func putRowSlice(row []interface{}) {
 //     DuckDB Appender API (bypasses SQL parsing entirely).
 //   - Periodically the active and standby memory tables are swapped atomically.
 //     The now-standby table (full of data) is sent to the flush goroutine which
-//     copies rows to DuckLake and truncates the standby table — all without
-//     blocking new writes that continue into the new active table.
+//     copies rows to DuckLake and truncates the standby table under its
+//     write lock. Appends only wait while that table is actually being flushed,
+//     not while its flush job waits for the catalog lock.
 //   - Catalog contention is handled with exponential-backoff retry.
 type TableWriter struct {
-	db        *sql.DB
-	tableFQN  string // DuckLake table: "homer_lake.hep_proto_1_call"
-	schema    *TableSchema
+	db       *sql.DB
+	tableFQN string // DuckLake table: "homer_lake.hep_proto_1_call"
+	schema   *TableSchema
 
 	// Double-buffer: two memory tables, swapped atomically.
 	// activeIdx 0 → memTables[0] is active (receives writes), memTables[1] is standby.
 	memTables [2]string
 	activeIdx atomic.Int32
+	// Each table permits one appender. Appends and INSERT/TRUNCATE flushes
+	// hold the exclusive slot lock; queued jobs take the catalog lock first.
+	memMu [2]sync.Mutex
+	// Protected by memMu. Committed rows must be cleared before another INSERT
+	// or append, including after a failed TRUNCATE.
+	slotCommitted [2]bool
 
-	batchMu   sync.Mutex
-	batch     [][]interface{}
-	batchSize int
+	appendMu      sync.Mutex // Serialize batch attempts without holding batchMu during I/O.
+	batchFailures int        // Protected by appendMu; reset after success or discard.
+	batchMu       sync.Mutex
+	batch         [][]interface{}
+	batchSize     int
+	batchSpace    chan struct{} // Broadcast under batchMu when a batch is handed off.
+	nextDropLog   atomic.Int64
 
 	// Pre-built flush/truncate SQL per buffer slot.
 	flushInsertSQL   [2]string // "INSERT INTO <lakeFQN> SELECT * FROM <memTable_N>"
@@ -480,11 +496,13 @@ type TableWriter struct {
 	flushCh   chan flushJob
 	flushWg   sync.WaitGroup
 	catalogMu *sync.Mutex // shared catalog lock from MultiTableWriter
+
+	// Notify the writer when a fatal flush invalidates its DuckDB instance.
+	onFatalFlush func(error)
 }
 
 // NewTableWriter creates a new table writer with a DuckLake table and
-// two in-memory buffer tables (double-buffer). It also starts a dedicated
-// flush goroutine that processes swap+flush jobs without blocking writers.
+// two in-memory buffer tables (double-buffer) and a dedicated flush goroutine.
 // catalogMu is the shared lock from MultiTableWriter that serializes
 // catalog-modifying operations (flush to DuckLake, compaction).
 func NewTableWriter(db *sql.DB, lakeName string, schema *TableSchema, batchSize int, catalogMu *sync.Mutex) (*TableWriter, error) {
@@ -549,6 +567,17 @@ func NewTableWriter(db *sql.DB, lakeName string, schema *TableSchema, batchSize 
 		}
 	}
 
+	// Existing lakes were created before isup_body. ADD COLUMN leaves old
+	// Parquet files readable: the new column is NULL on those rows.
+	if strings.Contains(schema.CreateSQL, "isup_body") {
+		for _, table := range append([]string{tableFQN}, tw.memTables[:]...) {
+			alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS isup_body BLOB", table)
+			if _, err := db.Exec(alter); err != nil {
+				return nil, fmt.Errorf("add isup_body to %s: %w", table, err)
+			}
+		}
+	}
+
 	// Start dedicated flush goroutine
 	tw.flushWg.Add(1)
 	go tw.flushWorker()
@@ -565,16 +594,50 @@ func (tw *TableWriter) activeMemTable() string {
 
 // Write buffers a record. When the batch reaches batchSize, it is flushed
 // to the in-memory DuckDB table via a single multi-row INSERT.
-func (tw *TableWriter) Write(values []interface{}) error {
-	tw.batchMu.Lock()
-	tw.batch = append(tw.batch, values)
-	needFlush := len(tw.batch) >= tw.batchSize
-	tw.batchMu.Unlock()
+const appendQueueWait = 5 * time.Second
 
-	if needFlush {
-		return tw.flushBatch()
+func (tw *TableWriter) Write(values []interface{}) error {
+	return tw.writeWithWait(values, appendQueueWait)
+}
+
+// Wait for space without holding batchMu, so the appender can drain the queue.
+// Start the timeout only when capacity is exhausted; notifications are shared
+// by all waiters and do not allocate a timer for normal writes.
+func (tw *TableWriter) writeWithWait(values []interface{}, wait time.Duration) error {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		tw.batchMu.Lock()
+		limit := max(1024, 2*tw.batchSize)
+		if len(tw.batch) < limit {
+			tw.batch = append(tw.batch, values)
+			needFlush := len(tw.batch) >= tw.batchSize
+			tw.batchMu.Unlock()
+			if needFlush {
+				return tw.flushBatch()
+			}
+			return nil
+		}
+		if tw.batchSpace == nil {
+			tw.batchSpace = make(chan struct{})
+		}
+		space := tw.batchSpace
+		tw.batchMu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		}
+		select {
+		case <-space:
+		case <-timer.C:
+			err := fmt.Errorf("append queue for %s remained full for %s (%d rows)", tw.tableFQN, wait, limit)
+			tw.dropBatchRows([][]interface{}{values}, "queue_timeout", err)
+			return err
+		}
 	}
-	return nil
 }
 
 // driverValPool recycles []driver.Value slices to avoid per-row allocation in flushBatch.
@@ -586,9 +649,30 @@ var batchSlicePool sync.Pool // elements: *[][]interface{}
 // flushBatch drains the Go-side batch into the currently active in-memory
 // DuckDB table using the Appender API. This bypasses SQL parsing entirely —
 // rows are written directly via DuckDB's columnar DataChunk interface.
-// The active slot is read atomically so this never conflicts with the flush
-// goroutine that operates on the standby slot.
-func (tw *TableWriter) flushBatch() error {
+// batchMu only protects the batch handoff. The active memory table is held
+// exclusively until the appender commits; waiting leaves batchMu free.
+const appendMaxFailures = 3
+
+func (tw *TableWriter) dropBatchRows(rows [][]interface{}, reason string, err error) {
+	metrics.DucklakeBatchDroppedRows.WithLabelValues(reason).Add(float64(len(rows)))
+	if tw.shouldLogBatchDrop(time.Now()) {
+		logger.Error("Discarding failed DuckLake append batch", "table", tw.tableFQN, "rows", len(rows), "reason", reason, "error", err)
+	}
+	for _, row := range rows {
+		putRowSlice(row)
+	}
+	clear(rows)
+}
+
+// Count every discarded row, but log at most once per table per ten seconds.
+func (tw *TableWriter) shouldLogBatchDrop(now time.Time) bool {
+	next := tw.nextDropLog.Load()
+	return now.UnixNano() >= next && tw.nextDropLog.CompareAndSwap(next, now.Add(10*time.Second).UnixNano())
+}
+
+func (tw *TableWriter) flushBatch() (result error) {
+	tw.appendMu.Lock()
+	defer tw.appendMu.Unlock()
 	tw.batchMu.Lock()
 	if len(tw.batch) == 0 {
 		tw.batchMu.Unlock()
@@ -606,8 +690,47 @@ func (tw *TableWriter) flushBatch() error {
 			tw.batch = (*recycled)[:0]
 		}
 	}
-	slot := int(tw.activeIdx.Load())
+
+	if tw.batchSpace != nil {
+		close(tw.batchSpace)
+		tw.batchSpace = nil
+	}
 	tw.batchMu.Unlock()
+
+	committed := false
+	retryable := true // Connection and failed-clear errors get a bounded retry window.
+	defer func() {
+		if !committed {
+			tw.batchFailures++
+			tw.batchMu.Lock()
+			if retryable && tw.batchFailures < appendMaxFailures && len(rows)+len(tw.batch) <= max(1024, 2*tw.batchSize) {
+				tw.batch = append(rows, tw.batch...)
+				tw.batchMu.Unlock()
+				return
+			}
+			tw.batchMu.Unlock()
+			reason := "retry_exhausted"
+			if !retryable {
+				reason = "non_retriable"
+			}
+			tw.dropBatchRows(rows, reason, result)
+			tw.batchFailures = 0
+			result = fmt.Errorf("discarded append batch for %s: %w", tw.tableFQN, result)
+		} else {
+			tw.batchFailures = 0
+			for _, row := range rows {
+				putRowSlice(row)
+			}
+			clear(rows)
+		}
+		batchSlicePool.Put(&rows)
+	}()
+
+	slot, err := tw.lockActiveMem()
+	if err != nil {
+		return err
+	}
+	defer tw.memMu[slot].Unlock()
 
 	start := time.Now()
 	nRows := len(rows)
@@ -627,23 +750,22 @@ func (tw *TableWriter) flushBatch() error {
 		vals = make([]driver.Value, nCols)
 	}
 
+	defer driverValPool.Put(&vals)
 	ctx := context.Background()
 	sqlConn, err := tw.db.Conn(ctx)
 	if err != nil {
-		driverValPool.Put(&vals)
-		// Clear per-row references and return row slices to pool before returning
-		// the outer slice, so packet payload strings are not retained in pooled memory.
-		for _, row := range rows {
-			putRowSlice(row)
-		}
-		for i := range rows {
-			rows[i] = nil
-		}
-		batchSlicePool.Put(&rows)
 		metrics.RecordPipelineStageError("ducklake", "batch_insert", "conn_error")
 		return fmt.Errorf("appender conn for %s: %w", memTable, err)
 	}
 	defer sqlConn.Close()
+	// Appender.Close can flush rows even after an earlier AppendRow error.
+	// An explicit transaction makes the whole batch retryable without copies
+	// of partially appended rows remaining in the memory table.
+	tx, err := sqlConn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin append into %s: %w", memTable, err)
+	}
+	defer tx.Rollback()
 
 	err = sqlConn.Raw(func(driverConn interface{}) error {
 		dc, ok := driverConn.(driver.Conn)
@@ -655,6 +777,9 @@ func (tw *TableWriter) flushBatch() error {
 			return appErr
 		}
 		for _, row := range rows {
+			if len(row) != nCols {
+				return fmt.Errorf("append row has %d columns, expected %d", len(row), nCols)
+			}
 			for i, v := range row {
 				vals[i] = cellToDriverValue(v)
 			}
@@ -666,53 +791,73 @@ func (tw *TableWriter) flushBatch() error {
 		return appender.Close()
 	})
 
-	// Return pooled slices regardless of error outcome.
-	driverValPool.Put(&vals)
-	// Return row slices to pool: Appender has already copied the data.
-	for _, row := range rows {
-		putRowSlice(row)
-	}
-	// Clear row references before returning outer slice to pool.
-	for i := range rows {
-		rows[i] = nil
-	}
-	batchSlicePool.Put(&rows)
-
 	if err != nil {
+		retryable = isFlushRetriableError(err.Error())
 		metrics.RecordPipelineStageError("ducklake", "batch_insert", "insert_error")
 		return fmt.Errorf("appender INSERT into %s (%d rows): %w", memTable, nRows, err)
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit append into %s: %w", memTable, err)
+	}
+	committed = true
 	metrics.RecordPipelineStageDuration("ducklake", "batch_insert", time.Since(start).Seconds())
 
 	return nil
 }
 
-// Close flushes remaining records and stops the flush goroutine.
-func (tw *TableWriter) Close() error {
-	if err := tw.flushBatch(); err != nil {
-		logger.Warn(fmt.Sprintf("flushBatch on close for %s: %v", tw.tableFQN, err))
+// lockActiveMem returns an exclusively locked active slot, redirecting a
+// waiter if a swap changed the active table. Committed rows must be cleared
+// before admitting new rows, including after an earlier failed TRUNCATE.
+func (tw *TableWriter) lockActiveMem() (int, error) {
+	for {
+		slot := int(tw.activeIdx.Load())
+		tw.memMu[slot].Lock()
+		if int(tw.activeIdx.Load()) != slot {
+			tw.memMu[slot].Unlock()
+			continue
+		}
+		if tw.slotCommitted[slot] {
+			if err := tw.clearSlot(slot); err != nil {
+				tw.memMu[slot].Unlock()
+				return 0, err
+			}
+		}
+		return slot, nil
 	}
-	close(tw.flushCh)
-	tw.flushWg.Wait()
-	return nil
 }
 
-// SwapAndFlush drains Go-side batches into the active memory table, then
-// atomically swaps active↔standby and enqueues the now-standby slot for
-// asynchronous flush to DuckLake. Writers are blocked only for the brief
-// swap (a single atomic store), not for the DuckLake INSERT.
-func (tw *TableWriter) SwapAndFlush() {
+// Close flushes remaining records and stops the flush goroutine.
+func (tw *TableWriter) Close() error {
+	closeErr := tw.flushBatch()
+	close(tw.flushCh)
+	tw.flushWg.Wait()
+	// A queued flush may have cleared committed rows that blocked the first
+	// append. Retry any retained Go batch before draining both memory tables.
+	if closeErr != nil {
+		closeErr = errors.Join(closeErr, tw.flushBatch())
+	}
+	for slot := range tw.memTables {
+		closeErr = errors.Join(closeErr, tw.flushSlotDirect(slot, tw.catalogMu))
+	}
+	return closeErr
+}
+
+// swapBuffer drains the Go batch and swaps slots without reserving the queued
+// slot. Appenders can reuse it until the flush actually obtains its write lock.
+func (tw *TableWriter) swapBuffer() int {
 	if err := tw.flushBatch(); err != nil {
 		logger.Warn(fmt.Sprintf("Failed to drain batch before swap for %s: %v", tw.tableFQN, err))
 	}
-
-	// Swap: the slot that was active becomes standby (to be flushed).
+	tw.batchMu.Lock()
+	defer tw.batchMu.Unlock()
 	old := int(tw.activeIdx.Load())
-	next := 1 - old
-	tw.activeIdx.Store(int32(next))
+	tw.activeIdx.Store(int32(1 - old))
+	return old
+}
 
-	tw.flushCh <- flushJob{slotIdx: old}
+func (tw *TableWriter) SwapAndFlush() {
+	tw.flushCh <- flushJob{slotIdx: tw.swapBuffer()}
 }
 
 // Flush is a synchronous convenience wrapper: swap buffers and wait for
@@ -783,79 +928,36 @@ func logFlushFailure(memName, tableFQN string, attempts int, err error) {
 func (tw *TableWriter) flushWorker() {
 	defer tw.flushWg.Done()
 	for job := range tw.flushCh {
-		tw.flushSlotToDuckLake(job.slotIdx)
+		_ = tw.flushSlotDirect(job.slotIdx, tw.catalogMu)
 	}
 }
 
-// flushSlotToDuckLake copies all rows from the given memory table slot to
-// the DuckLake persistent table, then truncates the memory table asynchronously.
-// Acquires catalogMu for the catalog-modifying INSERT and retries with
-// exponential backoff on transient errors (catalog contention, S3 HTTP).
-func (tw *TableWriter) flushSlotToDuckLake(slot int) {
-	start := time.Now()
-	memName := tw.memTables[slot]
-
-	var result sql.Result
-	var err error
-	backoff := flushBaseBackoff
-
-	for attempt := 0; attempt <= flushMaxRetries; attempt++ {
-		tw.catalogMu.Lock()
-		result, err = tw.db.Exec(tw.flushInsertSQL[slot])
-		tw.catalogMu.Unlock()
-		if err == nil {
-			break
-		}
-		errStr := err.Error()
-		if !isFlushRetriableError(errStr) || attempt == flushMaxRetries {
-			metrics.RecordPipelineStageError("ducklake", "flush", "insert_error")
-			logFlushFailure(memName, tw.tableFQN, attempt+1, err)
-			return
-		}
-		logger.Warn(fmt.Sprintf("flush %s: retriable error (attempt %d/%d), retrying in %v: %v",
-			memName, attempt+1, flushMaxRetries+1, backoff, err))
-		time.Sleep(backoff)
-		backoff *= 2
-	}
-
-	rowsFlushed, _ := result.RowsAffected()
-	elapsed := time.Since(start)
-	elapsedSec := elapsed.Seconds()
-
-	metrics.RecordDucklakeTableFlushDuration(tw.tableFQN, elapsedSec)
-	if rowsFlushed == 0 {
-		return
-	}
-	metrics.RecordDucklakeTableFlushedRows(tw.tableFQN, rowsFlushed)
-
+// clearSlot is called with memMu write-locked. A failed clear retains the committed
+// marker, so subsequent retries do not insert the same rows again.
+func (tw *TableWriter) clearSlot(slot int) error {
 	if _, err := tw.db.Exec(tw.flushTruncateSQL[slot]); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to clear memory table %s: %v", memName, err))
+		return fmt.Errorf("clear memory table %s: %w", tw.memTables[slot], err)
 	}
-
-	logger.Info("💾 Flushed rows", "count", rowsFlushed, "from", memName, "to", tw.tableFQN,
-		"elapsed", elapsed.Round(time.Millisecond), "rec_per_sec", fmt.Sprintf("%.0f", float64(rowsFlushed)/elapsedSec))
+	tw.slotCommitted[slot] = false
+	return nil
 }
 
 // flushSlotDirect copies rows from the given memory table slot to DuckLake.
-// When catalogMu is non-nil, it is locked only around each db.Exec attempt (not
-// during backoff sleep), matching flushSlotToDuckLake and allowing compaction
-// CatalogLock to run between retries on the same shared *sql.DB.
-func (tw *TableWriter) flushSlotDirect(slot int, catalogMu *sync.Mutex) {
+// Each attempt locks the catalog before the memory table, so a queued flush
+// waiting for compaction does not block appends. Failed clears retain the
+// committed marker and retries only clear those rows.
+func (tw *TableWriter) flushSlotDirect(slot int, catalogMu *sync.Mutex) error {
 	start := time.Now()
 	memName := tw.memTables[slot]
 
-	var result sql.Result
+	var rowsFlushed int64
 	var err error
 	backoff := flushBaseBackoff
 
 	for attempt := 0; attempt <= flushMaxRetries; attempt++ {
-		if catalogMu != nil {
-			catalogMu.Lock()
-		}
-		result, err = tw.db.Exec(tw.flushInsertSQL[slot])
-		if catalogMu != nil {
-			catalogMu.Unlock()
-		}
+		var copied int64
+		copied, err = tw.copyAndClearSlot(slot, catalogMu)
+		rowsFlushed += copied
 		if err == nil {
 			break
 		}
@@ -863,7 +965,10 @@ func (tw *TableWriter) flushSlotDirect(slot int, catalogMu *sync.Mutex) {
 		if !isFlushRetriableError(errStr) || attempt == flushMaxRetries {
 			metrics.RecordPipelineStageError("ducklake", "flush", "insert_error")
 			logFlushFailure(memName, tw.tableFQN, attempt+1, err)
-			return
+			if tw.onFatalFlush != nil && isDuckDBFatalError(errStr) {
+				tw.onFatalFlush(err)
+			}
+			return err
 		}
 		logger.Warn(fmt.Sprintf("flush %s: retriable error (attempt %d/%d), retrying in %v: %v",
 			memName, attempt+1, flushMaxRetries+1, backoff, err))
@@ -871,22 +976,53 @@ func (tw *TableWriter) flushSlotDirect(slot int, catalogMu *sync.Mutex) {
 		backoff *= 2
 	}
 
-	rowsFlushed, _ := result.RowsAffected()
 	elapsed := time.Since(start)
 	elapsedSec := elapsed.Seconds()
 
 	metrics.RecordDucklakeTableFlushDuration(tw.tableFQN, elapsedSec)
 	if rowsFlushed == 0 {
-		return
+		return nil
 	}
 	metrics.RecordDucklakeTableFlushedRows(tw.tableFQN, rowsFlushed)
 
-	if _, err := tw.db.Exec(tw.flushTruncateSQL[slot]); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to clear memory table %s: %v", memName, err))
-	}
-
 	logger.Info("💾 Flushed rows", "count", rowsFlushed, "from", memName, "to", tw.tableFQN,
 		"elapsed", elapsed.Round(time.Millisecond), "rec_per_sec", fmt.Sprintf("%.0f", float64(rowsFlushed)/elapsedSec))
+	return nil
+}
+
+// copyAndClearSlot holds the write lock across INSERT and TRUNCATE. A
+// committed marker survives a failed clear; neither retries nor appends may
+// insert those rows again. The catalog mutex is released before clearing.
+func (tw *TableWriter) copyAndClearSlot(slot int, catalogMu *sync.Mutex) (int64, error) {
+	if catalogMu != nil {
+		catalogMu.Lock()
+	}
+	tw.memMu[slot].Lock()
+	defer tw.memMu[slot].Unlock()
+	if tw.slotCommitted[slot] {
+		if catalogMu != nil {
+			catalogMu.Unlock()
+		}
+		return 0, tw.clearSlot(slot)
+	}
+	result, err := tw.db.Exec(tw.flushInsertSQL[slot])
+	if catalogMu != nil {
+		catalogMu.Unlock()
+	}
+	if err != nil {
+		return 0, err
+	}
+	// Exec succeeded: even an unavailable row count must not allow reinsertion.
+	tw.slotCommitted[slot] = true
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if rows == 0 {
+		tw.slotCommitted[slot] = false
+		return 0, nil
+	}
+	return rows, tw.clearSlot(slot)
 }
 
 // GetStats returns statistics for this table

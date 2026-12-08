@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -52,7 +53,9 @@ func (h *AuthHandler) V4OAuth2Redirect(c echo.Context) error {
 			oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		)
 	}
-	h.oauthState.Put(state, provider.Name, pkceVerifier, 15*time.Minute)
+	if err := h.putOAuthState(c, state, provider.Name, pkceVerifier); err != nil {
+		return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to store OAuth state")
+	}
 
 	authURL := provider.OAuth2Config.AuthCodeURL(state, opts...)
 	return c.Redirect(http.StatusFound, authURL)
@@ -81,7 +84,7 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Authorization code and state are required")
 	}
 
-	entry, ok := h.oauthState.Take(state)
+	entry, ok := h.takeOAuthState(c, state)
 	if !ok || entry.ProviderName != provider.Name {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid or expired OAuth2 state")
 	}
@@ -133,6 +136,25 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 		display = email
 	}
 
+	idIss, idSub, idVerified := oauthIDTokenClaims(tok)
+	if sub != "" && idSub != "" && sub != idSub {
+		return h.oauthRedirectWithError(c, provider, "OAuth subject mismatch between userinfo and id_token")
+	}
+	if sub == "" {
+		sub = idSub
+	}
+	if sub == "" {
+		return h.oauthRedirectWithError(c, provider, "OAuth profile did not contain sub")
+	}
+	tokenURL := ""
+	if provider.OAuth2Config != nil {
+		tokenURL = provider.OAuth2Config.Endpoint.TokenURL
+	}
+	issuer, err := oauthResolveIssuer(oauthStringClaim(profile, "iss"), idIss, provider.Issuer, tokenURL)
+	if err != nil {
+		return h.oauthRedirectWithError(c, provider, err.Error())
+	}
+
 	username := oauthPickUsername(preferred, email, sub)
 	if username == "" {
 		return h.oauthRedirectWithError(c, provider, "OAuth profile did not contain a usable username (preferred_username, email, or sub)")
@@ -156,7 +178,19 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 		)
 	}
 
-	u, err := h.resolveOrProvisionOAuthUser(ctx, provider, username, email, display, staffAdmin)
+	u, err := h.resolveOrProvisionOAuthUser(ctx, provider, oauthLoginIdentity{
+		Issuer:        issuer,
+		Subject:       sub,
+		Username:      username,
+		Email:         email,
+		EmailVerified: oauthEmailVerified(profile) || idVerified,
+		Display:       display,
+		StaffAdmin:    staffAdmin,
+	})
+	var linkErr *oauthLinkRequiredError
+	if errors.As(err, &linkErr) {
+		return h.redirectOAuthLink(c, provider, linkErr)
+	}
 	if err != nil {
 		return h.oauthRedirectWithError(c, provider, err.Error())
 	}
@@ -167,7 +201,9 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 
 	one := newSessionID()
 	if h.oneTimeStore != nil {
-		h.oneTimeStore.Put(one, u.Username, isAdmin, 10*time.Minute)
+		if err := h.putOneTimeToken(c, one, u.Username, isAdmin); err != nil {
+			return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to store OAuth login")
+		}
 	}
 
 	target, err := resolveOAuthClientRedirect(c, provider)
@@ -197,127 +233,293 @@ func oauthErrorClientRedirect(provider *OAuthProvider) (*url.URL, error) {
 	if configured == "" {
 		return &url.URL{Path: "/"}, nil
 	}
-	if strings.HasPrefix(configured, "//") {
+	configured = strings.ReplaceAll(configured, "\\", "/")
+	if strings.HasPrefix(configured, "//") || strings.ContainsAny(configured, "\r\n\t") {
 		return nil, fmt.Errorf("invalid provider callback_url")
 	}
 	u, err := url.Parse(configured)
 	if err != nil {
 		return nil, fmt.Errorf("invalid provider callback_url")
 	}
-	if u.Scheme != "" && u.Host != "" {
-		return u, nil
+	if u.Hostname() != "" {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, fmt.Errorf("invalid provider callback_url")
+		}
+		return &url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawQuery: u.RawQuery}, nil
 	}
-	if strings.HasPrefix(u.Path, "/") {
-		return u, nil
+	if u.Scheme != "" || u.User != nil || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return nil, fmt.Errorf("invalid provider callback_url")
 	}
-	return nil, fmt.Errorf("invalid provider callback_url")
+	return &url.URL{Path: u.Path, RawQuery: u.RawQuery}, nil
 }
 
 // resolveOAuthClientRedirect picks a safe post-login redirect URL.
-// Configured provider.CallbackURL wins; otherwise only same-site relative paths are allowed.
+// A configured callback_url is used as-is. Otherwise redirect_uri may only be a local path.
 func resolveOAuthClientRedirect(c echo.Context, provider *OAuthProvider) (*url.URL, error) {
-	configured := strings.TrimSpace(provider.CallbackURL)
-	requested := strings.TrimSpace(c.QueryParam("redirect_uri"))
-
-	raw := configured
-	if raw == "" {
-		raw = requested
+	if provider != nil && strings.TrimSpace(provider.CallbackURL) != "" {
+		return oauthErrorClientRedirect(provider)
 	}
-	if raw == "" {
+	requested := ""
+	if c != nil {
+		requested = strings.TrimSpace(c.QueryParam("redirect_uri"))
+	}
+	// Browsers treat backslash as a slash, so /\evil.com is a protocol-relative URL.
+	requested = strings.ReplaceAll(requested, "\\", "/")
+	if requested == "" {
 		return &url.URL{Path: "/"}, nil
 	}
-	if strings.HasPrefix(raw, "//") {
+	if !isLocalURL(requested) {
 		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	u, err := url.Parse(raw)
+	u, err := url.Parse(requested)
 	if err != nil {
 		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	if u.Scheme != "" && u.Host != "" {
-		if configured == "" {
-			return nil, fmt.Errorf("absolute redirect URL requires provider callback_url")
-		}
-		allowed, err := url.Parse(configured)
-		if err != nil {
-			return nil, fmt.Errorf("invalid provider callback_url")
-		}
-		if !oauthRedirectOriginsMatch(allowed, u) {
-			return nil, fmt.Errorf("redirect URL origin not allowed")
-		}
-		return u, nil
+	if u.Hostname() != "" {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	// Path-only redirect (e.g. / or /login). Reject user override when callback_url is set.
-	if configured != "" && requested != "" && requested != configured {
-		req, err := url.Parse(requested)
-		if err != nil || req.Scheme != "" || req.Host != "" {
-			return nil, fmt.Errorf("redirect_uri not allowed")
-		}
+	if u.Scheme != "" || u.User != nil || u.Opaque != "" {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-	if !strings.HasPrefix(u.Path, "/") {
-		return nil, fmt.Errorf("redirect path must start with /")
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-	return u, nil
+	return &url.URL{Path: u.Path, RawQuery: u.RawQuery}, nil
 }
 
-func oauthRedirectOriginsMatch(allowed, target *url.URL) bool {
-	if allowed == nil || target == nil {
+// isLocalURL reports whether raw is a same-origin path.
+// A scheme, a host, userinfo, or a protocol-relative form is rejected.
+func isLocalURL(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, "\\\t\r\n ") {
 		return false
 	}
-	return strings.EqualFold(allowed.Scheme, target.Scheme) &&
-		strings.EqualFold(allowed.Host, target.Host)
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(raw, "//") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return false
+	}
+	if u.Hostname() != "" || u.Scheme != "" || u.User != nil || u.Opaque != "" {
+		return false
+	}
+	return u.Path == "/" || (strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//"))
 }
 
-func (h *AuthHandler) resolveOrProvisionOAuthUser(ctx context.Context, p *OAuthProvider, username, email, display string, staffAdmin bool) (*services.User, error) {
+// oauthLoginIdentity is the OIDC identity taken from userinfo and the ID token.
+// Username is only a display key for a new row. It is not an authentication key.
+type oauthLoginIdentity struct {
+	Issuer        string
+	Subject       string
+	Username      string
+	Email         string
+	EmailVerified bool
+	Display       string
+	StaffAdmin    bool
+}
+
+// oauthLinkRequiredError means an existing unbound local account has this
+// username. The caller must not start a session until the local password is
+// proved, or the user explicitly asks for a separate new account.
+type oauthLinkRequiredError struct {
+	Username       string
+	Issuer         string
+	Subject        string
+	Email          string
+	Display        string
+	StaffAdmin     bool
+	AllowProvision bool
+}
+
+func (e *oauthLinkRequiredError) Error() string {
+	return "oauth identity is not linked; local password required"
+}
+
+func (e *oauthLinkRequiredError) pending() oauthLinkPending {
+	return oauthLinkPending{
+		Username:       e.Username,
+		Issuer:         e.Issuer,
+		Subject:        e.Subject,
+		Email:          e.Email,
+		Display:        e.Display,
+		StaffAdmin:     e.StaffAdmin,
+		AllowProvision: e.AllowProvision,
+	}
+}
+
+func (h *AuthHandler) resolveOrProvisionOAuthUser(ctx context.Context, p *OAuthProvider, ident oauthLoginIdentity) (*services.User, error) {
 	if h.userService == nil {
 		return nil, fmt.Errorf("user database not configured")
 	}
-	username = strings.TrimSpace(username)
+	issuer := services.NormalizeOAuthIssuer(ident.Issuer)
+	subject := strings.TrimSpace(ident.Subject)
+	username := strings.TrimSpace(ident.Username)
+	if issuer == "" || subject == "" {
+		return nil, fmt.Errorf("OAuth profile did not contain a stable issuer and subject")
+	}
 	if username == "" {
 		return nil, fmt.Errorf("empty username")
 	}
 
-	if u, err := h.userService.GetUserByUsername(ctx, username); err == nil && u != nil {
-		if !u.IsActive {
-			return nil, fmt.Errorf("user is disabled")
-		}
-		if staffAdmin && !u.IsAdmin {
-			u2 := *u
-			u2.IsAdmin = true
-			return &u2, nil
-		}
-		return u, nil
+	if u, err := h.userService.GetUserByOAuth(ctx, issuer, subject); err == nil && u != nil {
+		return oauthSessionUser(u, ident.StaffAdmin)
+	} else if err != nil && !isMissingUser(err) {
+		return nil, err
 	}
 
-	if email != "" {
-		if u, err := h.userService.GetUserByEmail(ctx, email); err == nil && u != nil {
+	if p != nil && p.LinkByEmail && ident.EmailVerified && strings.TrimSpace(ident.Email) != "" {
+		if u, err := h.userService.GetUserByEmail(ctx, ident.Email); err == nil && u != nil {
 			if !u.IsActive {
 				return nil, fmt.Errorf("user is disabled")
 			}
-			if staffAdmin && !u.IsAdmin {
-				u2 := *u
-				u2.IsAdmin = true
-				return &u2, nil
+			// Verified email may attach only to a non-admin account that has
+			// no binding yet. Admin and already-linked accounts stay put.
+			if !u.IsAdmin && strings.TrimSpace(u.OAuthSubject) == "" {
+				if err := h.userService.BindOAuthIdentity(ctx, u.ID, issuer, subject); err != nil {
+					return nil, err
+				}
+				u.OAuthIssuer = issuer
+				u.OAuthSubject = subject
+				return oauthSessionUser(u, ident.StaffAdmin)
 			}
-			return u, nil
+		} else if err != nil && !isMissingUser(err) {
+			return nil, err
 		}
 	}
 
-	if p.SkipAutoProvision {
-		return nil, fmt.Errorf("no matching user and skip_auto_provision is true")
+	existing, err := h.userService.GetUserByUsername(ctx, username)
+	if err != nil && !isMissingUser(err) {
+		return nil, err
+	}
+	if existing != nil {
+		if !existing.IsActive {
+			return nil, fmt.Errorf("user is disabled")
+		}
+		boundSubject := strings.TrimSpace(existing.OAuthSubject)
+		sameBinding := boundSubject != "" && boundSubject == subject && services.NormalizeOAuthIssuer(existing.OAuthIssuer) == issuer
+		if sameBinding {
+			return oauthSessionUser(existing, ident.StaffAdmin)
+		}
+		if boundSubject == "" {
+			// Do not sign this identity into the local account, and do not
+			// copy its admin flag. Password proof or an explicit admin link
+			// is required. A separate new user is offered only when provisioning
+			// is enabled.
+			return nil, &oauthLinkRequiredError{
+				Username:       existing.Username,
+				Issuer:         issuer,
+				Subject:        subject,
+				Email:          strings.TrimSpace(ident.Email),
+				Display:        ident.Display,
+				StaffAdmin:     ident.StaffAdmin,
+				AllowProvision: p == nil || !p.SkipAutoProvision,
+			}
+		}
+		if p != nil && p.SkipAutoProvision {
+			return nil, fmt.Errorf("oauth identity is not linked to a Homer user")
+		}
+		alt, err := h.availableOAuthUsername(ctx, subject)
+		if err != nil {
+			return nil, err
+		}
+		return h.provisionOAuthUser(ctx, alt, ident.Email, ident.Display, issuer, subject, ident.StaffAdmin)
 	}
 
+	if p != nil && p.SkipAutoProvision {
+		return nil, fmt.Errorf("oauth identity is not linked to a Homer user")
+	}
+	return h.provisionOAuthUser(ctx, username, ident.Email, ident.Display, issuer, subject, ident.StaffAdmin)
+}
+
+func oauthSessionUser(u *services.User, staffAdmin bool) (*services.User, error) {
+	if u == nil {
+		return nil, fmt.Errorf("user not found")
+	}
+	if !u.IsActive {
+		return nil, fmt.Errorf("user is disabled")
+	}
+	if staffAdmin && !u.IsAdmin {
+		cp := *u
+		cp.IsAdmin = true
+		return &cp, nil
+	}
+	return u, nil
+}
+
+func (h *AuthHandler) provisionOAuthUser(ctx context.Context, username, email, display, issuer, subject string, staffAdmin bool) (*services.User, error) {
+	email = h.oauthEmailForNewUser(ctx, email)
 	randPass, err := randomHex(32)
 	if err != nil {
 		return nil, fmt.Errorf("internal error")
 	}
-	isAdmin := staffAdmin
-	if _, cerr := h.userService.CreateUser(ctx, username, randPass, email, display, isAdmin, true); cerr != nil {
-		return nil, fmt.Errorf("failed to create user: %w", cerr)
+	id, err := h.userService.CreateUser(ctx, username, randPass, email, display, staffAdmin, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
-	return h.userService.GetUserByUsername(ctx, username)
+	if err := h.userService.BindOAuthIdentity(ctx, id, issuer, subject); err != nil {
+		_, _ = h.userService.DeleteUser(ctx, id)
+		return nil, err
+	}
+	return h.userService.GetUserByID(ctx, id)
+}
+
+func (h *AuthHandler) oauthEmailForNewUser(ctx context.Context, email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" || h.userService == nil {
+		return ""
+	}
+	if u, err := h.userService.GetUserByEmail(ctx, email); err == nil && u != nil {
+		return ""
+	}
+	return email
+}
+
+func (h *AuthHandler) availableOAuthUsername(ctx context.Context, subject string) (string, error) {
+	base := oauthSubjectUsername(subject)
+	for i := 0; i < 20; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", base, i+1)
+		}
+		_, err := h.userService.GetUserByUsername(ctx, name)
+		if isMissingUser(err) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("could not allocate a username for this oauth identity")
+}
+
+func oauthSubjectUsername(subject string) string {
+	var b strings.Builder
+	for _, r := range subject {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		s = "user"
+	}
+	if len(s) > 80 {
+		s = s[:80]
+		s = strings.TrimRight(s, "-")
+	}
+	return "oidc-" + s
+}
+
+func isMissingUser(err error) bool {
+	return err != nil && err.Error() == "user not found"
 }
 
 func oauthStringClaim(m map[string]interface{}, key string) string {

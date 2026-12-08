@@ -39,6 +39,7 @@ type TLSServer struct {
 	stopOnce    sync.Once
 	connSem     chan struct{}
 	readTimeout time.Duration
+	conns       connSet // open connections, closed by Stop
 }
 
 // NewTLSServer creates a new TLS server
@@ -76,16 +77,23 @@ func (s *TLSServer) Start() error {
 		MaxVersion:   getTLSVersion(s.config.MaxTLSVersion),
 	}
 
-	// Load CA cert for client verification if mutual TLS is enabled
+	// Load CA cert for client verification if mutual TLS is enabled.
+	// Fail closed when mutual_tls is set without cacert: otherwise
+	// ClientAuth stays NoClientCert and any client is accepted
+	// (GHSA-2v9j-m2v3-x9qr).
 	if s.config.MutualTLS && s.config.CaCert != "" {
 		caCert, err := os.ReadFile(s.config.CaCert)
 		if err != nil {
 			return fmt.Errorf("TLS load CA cert error: %w", err)
 		}
 		caCertPool := x509.NewCertPool()
-		caCertPool.AppendCertsFromPEM(caCert)
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			return fmt.Errorf("TLS parse CA cert error: no certificates in %s", s.config.CaCert)
+		}
 		tlsConfig.ClientCAs = caCertPool
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	} else if s.config.MutualTLS && s.config.CaCert == "" {
+		return fmt.Errorf("mutual TLS is enabled but CA certificate (cacert) is not provided")
 	}
 
 	if s.config.InsecureSkipVerify {
@@ -123,6 +131,10 @@ func (s *TLSServer) Start() error {
 			continue
 		}
 
+		if !s.conns.add(conn) {
+			<-s.connSem
+			continue
+		}
 		atomic.AddInt64(&s.writer.connCount, 1)
 		s.wg.Add(1)
 		go s.handleConnection(conn)
@@ -136,6 +148,9 @@ func (s *TLSServer) Stop() {
 		if s.listener != nil {
 			s.listener.Close()
 		}
+		// Close open connections too: a handler waiting for the next frame
+		// of an idle client would otherwise hold Stop until read_timeout_sec.
+		s.conns.closeAll()
 		s.wg.Wait()
 	})
 }
@@ -145,6 +160,7 @@ func (s *TLSServer) Stop() {
 // to avoid per-packet heap allocations (same pattern as TCP).
 func (s *TLSServer) handleConnection(conn net.Conn) {
 	defer s.wg.Done()
+	defer s.conns.remove(conn)
 	defer conn.Close()
 	defer atomic.AddInt64(&s.writer.connCount, -1)
 	defer func() { <-s.connSem }()

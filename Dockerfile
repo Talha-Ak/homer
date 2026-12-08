@@ -3,9 +3,12 @@
 #
 # Base tags are digest-pinned (GHSA-9c8w-qvmp-pvjj). Refresh digests when
 # rebuilding: docker buildx imagetools inspect <image>:<tag>
+# The golang tag must match the `go` line in src/go.mod. The official image
+# sets GOTOOLCHAIN=local, so a newer go.mod fails the build instead of
+# downloading a toolchain.
 FROM node:22-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS nodejs
 
-FROM golang:1.27.1-bookworm@sha256:648f440f42a0958804efb24df176f806f9d353b41f1c0627f666428e40310f6b AS devbase
+FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS devbase
 
 # Base build deps (no Debian nodejs — bookworm ships Node 18; Vite 7 needs 20.19+ / 22.12+).
 # Node comes from the official image above — do not curl|bash NodeSource as root.
@@ -47,11 +50,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /etc/pki/tls/certs \
     && ln -sf /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt
 
-WORKDIR /
-COPY --from=builder /homer-core/homer .
+# Binary is at /homer (absolute), not under WORKDIR. WORKDIR must be a
+# directory uid 1000 can write: DuckDB/DuckLake stage parquet and spill
+# files as cwd/.tmp when temp_directory is unset (sipcapture/homer#1020).
+COPY --from=builder /homer-core/homer /homer
 COPY --from=builder /homer-core/src/dist /usr/local/homer-core/dist
 RUN ln -s /usr/local/homer-core/dist /dist \
     && chmod 0755 /homer
+WORKDIR /data/homer
 
 # DuckDB caps for the generic all-in-one image. Override at runtime, e.g.
 #   docker run -e HOMER_STORAGE_DUCKLAKE_TUNING_MEMORY_LIMIT=8GB ...

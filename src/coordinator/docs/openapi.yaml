@@ -157,6 +157,41 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/ServerError"
+  /auth/oauth2/link:
+    post:
+      tags: [Auth]
+      summary: Link an OAuth identity to a local user, or create a separate user
+      description: >
+        Used after the callback redirects with oauth_link because the IdP
+        username matches an unbound local account. The token is not a session
+        and is rejected by /auth/oauth2/token. password proves the local
+        account named inside the token. create starts a separate user and is
+        rejected when skip_auto_provision is true.
+      operationId: authOauth2Link
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OAuth2Link"
+      responses:
+        "201":
+          description: Session issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /users:
     get:
       tags: [Users]
@@ -1709,10 +1744,8 @@ paths:
           $ref: "#/components/responses/ServerError"
     post:
       tags: [Agents]
-      summary: Create agent subscription (Auth-Token)
+      summary: Create agent subscription (admin)
       operationId: agentSubscriptionsCreate
-      security:
-        - authTokenHeader: []
       requestBody:
         required: true
         content:
@@ -1730,6 +1763,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/ServerError"
   /agents/subscriptions/{subscriptionId}:
@@ -1756,7 +1791,7 @@ paths:
           $ref: "#/components/responses/ServerError"
     put:
       tags: [Agents]
-      summary: Update agent subscription
+      summary: Update agent subscription (admin)
       operationId: agentSubscriptionsUpdate
       parameters:
         - $ref: "#/components/parameters/AgentSubId"
@@ -1777,13 +1812,15 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/ServerError"
     delete:
       tags: [Agents]
-      summary: Delete agent subscription
+      summary: Delete agent subscription (admin)
       operationId: agentSubscriptionsDelete
       parameters:
         - $ref: "#/components/parameters/AgentSubId"
@@ -1792,6 +1829,8 @@ paths:
           description: Deleted
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -2458,6 +2497,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: Conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Not found
       content:
@@ -2581,6 +2626,19 @@ components:
         token:
           type: string
           example: token
+    OAuth2Link:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: oauth_link value from the callback redirect
+        password:
+          type: string
+          description: Local Homer password for the account named by the token
+        create:
+          type: boolean
+          description: Create a separate user instead of linking. Ignored when password is also used. Rejected when auto-provision is disabled.
     AuthProvidersResponse:
       type: object
       properties:
@@ -2660,6 +2718,12 @@ components:
           type: string
         user_group:
           type: string
+        oauth_issuer:
+          type: string
+          description: OIDC issuer. Set together with oauth_subject, or omit both.
+        oauth_subject:
+          type: string
+          description: OIDC sub. Set together with oauth_issuer, or omit both.
     UserPatch:
       type: object
       properties:
@@ -2682,6 +2746,12 @@ components:
           type: string
         user_group:
           type: string
+        oauth_issuer:
+          type: string
+          description: OIDC issuer. Send both oauth fields, or both empty to clear the binding. Administrators only.
+        oauth_subject:
+          type: string
+          description: OIDC sub.
     User:
       type: object
       properties:
@@ -2707,6 +2777,12 @@ components:
           type: string
         user_group:
           type: string
+        oauth_issuer:
+          type: string
+          description: OIDC issuer linked to this user. Empty when the account is local-only.
+        oauth_subject:
+          type: string
+          description: OIDC sub linked to this user.
     UserResponse:
       type: object
       properties:

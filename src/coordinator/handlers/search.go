@@ -83,6 +83,8 @@ type SearchHandler struct {
 	// SELECT uuid, timestamp (filter/sort/LIMIT), then a bounded SELECT * by
 	// uuid IN (…). Mirrors storage.ducklake.search.lazy_payload (default on).
 	lazyPayloadHydration bool
+	// decoderShark is the optional tshark dissector used by POST /messages/decoded.
+	decoderShark config.DecoderSharkConfig
 }
 
 // NewSearchHandler creates a new search handler.
@@ -126,6 +128,11 @@ func (h *SearchHandler) SetLazyPayloadHydration(enabled bool) {
 // be called concurrently with in-flight requests.
 func (h *SearchHandler) SetCorrelator(c Correlator) {
 	h.correlation = c
+}
+
+// SetDecoderShark configures the optional tshark decoder (coordinator.decoder_shark).
+func (h *SearchHandler) SetDecoderShark(cfg config.DecoderSharkConfig) {
+	h.decoderShark = cfg
 }
 
 // SimpleSearchRequest represents the simple UI search request
@@ -224,10 +231,10 @@ func (h *SearchHandler) buildSimpleSearchSQL(req *SimpleSearchRequest) (string, 
 		conditions = append(conditions, fmt.Sprintf("method = '%s'", sqlvalidator.SafeString(req.Method)))
 	}
 	if req.SrcIP != "" {
-		conditions = append(conditions, fmt.Sprintf("src_ip = '%s'", sqlvalidator.SafeString(req.SrcIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("src_ip", req.SrcIP))
 	}
 	if req.DstIP != "" {
-		conditions = append(conditions, fmt.Sprintf("dst_ip = '%s'", sqlvalidator.SafeString(req.DstIP)))
+		conditions = append(conditions, sqlvalidator.IPEqualsClause("dst_ip", req.DstIP))
 	}
 	if req.NodeID != "" {
 		conditions = append(conditions, fmt.Sprintf("node_id = '%s'", sqlvalidator.SafeString(req.NodeID)))

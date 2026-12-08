@@ -9,18 +9,19 @@
 // DuckLake is a lakehouse format that combines Parquet files with a SQL catalog
 // for features like time travel, snapshots, and ACID transactions.
 //
-// DuckLake catalog — sqlite. Parquet data may live on local disk or S3 via data_path.
+// DuckLake catalogs use SQLite or PostgreSQL. Parquet data may live on local
+// disk or object storage via data_path.
 package ducklake
 
 import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -29,20 +30,21 @@ import (
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
 
-// CatalogType — DuckLake catalog (sqlite).
+// CatalogType identifies the DuckLake metadata backend.
 type CatalogType string
 
 const (
 	// CatalogSQLite — DuckLake catalog backed by a local .sqlite file.
-	CatalogSQLite CatalogType = "sqlite"
+	CatalogSQLite   CatalogType = "sqlite"
+	CatalogPostgres CatalogType = "postgres"
 )
 
 // Config holds DuckLake configuration
 type Config struct {
-	// CatalogType — sqlite (empty = sqlite).
+	// CatalogType — sqlite or postgres (empty defaults to sqlite).
 	CatalogType CatalogType
 
-	// CatalogPath — .sqlite file for the DuckLake catalog
+	// CatalogPath — SQLite filename or PostgreSQL connection string.
 	CatalogPath string
 
 	// DataPath: path for Parquet data files
@@ -100,6 +102,8 @@ type Config struct {
 	TuningThreads       int
 	TuningMemoryLimit   string
 	TuningTempDirectory string
+	// TuningExternalFileCache: nil = off, see ApplyWritePathExternalFileCache.
+	TuningExternalFileCache *bool
 
 	// ExclusiveLock, when true, makes the writer take an exclusive OS file lock
 	// (flock) on the SQLite catalog before attaching. A second writer process on
@@ -230,6 +234,14 @@ type MultiTableWriter struct {
 	// it (on Stop) releases the lock. The OS also releases it on process exit.
 	writerLock *os.File
 
+	// releaseAttachMark clears the in-process "catalog attached" mark (see
+	// MarkCatalogAttached) after db is closed.
+	releaseAttachMark func()
+
+	// failure receives the first error after which DuckDB invalidated db
+	// (see Invalidated). Shared by all shards of a ShardedWriter.
+	failure *instanceFailure
+
 	// Centralized single-writer flush queue. When non-nil, all DuckLake INSERT
 	// operations go through a single goroutine, eliminating catalog contention.
 	flushQueueCh chan centralFlushJob
@@ -278,7 +290,13 @@ type Snapshot struct {
 
 // NewMultiTableWriter creates a new multi-table DuckLake writer
 func NewMultiTableWriter(config Config) (*MultiTableWriter, error) {
-	ct, err := NormalizeSQLiteCatalog(config.CatalogType)
+	return newMultiTableWriter(config, newInstanceFailure())
+}
+
+// newMultiTableWriter creates a writer that reports an invalidated DuckDB
+// instance on failure.
+func newMultiTableWriter(config Config, failure *instanceFailure) (*MultiTableWriter, error) {
+	ct, err := ResolveCatalogType(config.CatalogType, config.CatalogPath)
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +338,7 @@ func NewMultiTableWriter(config Config) (*MultiTableWriter, error) {
 		flushInterval: config.FlushInterval,
 		lakeName:      config.LakeName,
 		searchBuffer:  config.SearchBuffer,
+		failure:       failure,
 	}
 
 	// Enable single-writer flush queue: explicit config or auto for SQLite (always)
@@ -333,6 +352,7 @@ func NewMultiTableWriter(config Config) (*MultiTableWriter, error) {
 	}
 
 	if err := mtw.connect(); err != nil {
+		_ = mtw.Stop()
 		return nil, err
 	}
 
@@ -372,85 +392,36 @@ func (mtw *MultiTableWriter) connect() error {
 		logger.Info(fmt.Sprintf("DuckLake writer holds exclusive catalog lock: %s.lock", mtw.config.CatalogPath))
 	}
 
-	// SET s3_* is session-scoped: replay it on every new pooled connection.
-	// Without this, the pool can hand out a fresh connection without those
-	// settings → intermittent S3 404 / NoSuchBucket on flush.
-	s3Stmts := S3ClientSettingsSQL(
-		mtw.config.S3Region,
-		mtw.config.S3AccessKeyID,
-		mtw.config.S3SecretAccessKey,
-		mtw.config.S3Endpoint,
-		mtw.config.S3UseSSL,
-		mtw.config.S3URLStyle,
-	)
-	connector, err := duckdb.NewConnector("", func(execer driver.ExecerContext) error {
-		for _, stmt := range s3Stmts {
-			if _, err := execer.ExecContext(context.Background(), stmt, nil); err != nil {
-				return fmt.Errorf("duckdb conn init %s: %w", s3SettingName(stmt), err)
-			}
-		}
-		return nil
-	})
+	db, err := newLakeDuckDB(mtw.config, writerPoolConns)
 	if err != nil {
-		return fmt.Errorf("failed to open DuckDB: %w", err)
+		return err
 	}
-	db := sql.OpenDB(connector)
-	db.SetMaxOpenConns(writerPoolConns)
-	db.SetMaxIdleConns(writerPoolConns)
 	mtw.db = db
 
-	// Apply DuckDB engine tuning (memory_limit, threads, temp_directory)
-	// before LOAD / ATTACH so the limits are in effect for the catalog
-	// bring-up too. When the operator hasn't set threads or memory_limit,
-	// apply sensible defaults so DuckDB doesn't oversubscribe the host
-	// (by default DuckDB claims all cores and ~80% of RAM).
-	threads := mtw.config.TuningThreads
-	memLimit := mtw.config.TuningMemoryLimit
-	if threads == 0 {
-		threads = AutoThreads()
-		logger.Info("DuckDB writer: auto-limiting threads (operator did not set tuning.threads)",
-			"threads", threads, "host_cpus", runtime.NumCPU())
-	}
-	if strings.TrimSpace(memLimit) == "" {
-		memLimit = "2GB"
-		logger.Info("DuckDB writer: auto-limiting memory (operator did not set tuning.memory_limit)",
-			"memory_limit", memLimit)
-	}
-	// In-memory DuckDB has disk spilling DISABLED unless temp_directory is
-	// set. With the writer pool, search + flush + compaction run concurrently
-	// against the same memory_limit, so without a spill path long-range
-	// searches abort with Out of Memory instead of spilling to disk.
-	tempDir := mtw.config.TuningTempDirectory
-	if strings.TrimSpace(tempDir) == "" {
-		tempDir = DefaultSpillDirectory(mtw.config.CatalogPath)
-		if tempDir != "" {
-			logger.Info("DuckDB writer: defaulting spill directory (operator did not set tuning.temp_directory)",
-				"temp_directory", tempDir)
-		}
-	}
-	ApplyDuckDBTuning(db, threads, memLimit, tempDir, "writer")
-	ApplyDuckDBMemorySafety(db, "writer")
+	// Apply DuckDB engine tuning before LOAD / ATTACH so the limits are
+	// in effect for catalog bring-up too. In-memory DuckDB cannot spill
+	// unless temp_directory is set (search + flush share the same
+	// memory_limit; compaction runs on its own instance).
+	ApplyHomerDuckDBDefaults(db, mtw.config.TuningThreads, mtw.config.TuningMemoryLimit,
+		mtw.config.TuningTempDirectory, mtw.config.CatalogPath, "writer", mtw.config.CatalogType)
+	ApplyWritePathExternalFileCache(db, mtw.config.TuningExternalFileCache, "writer")
 
-	// Load DuckLake extension (must be pre-installed via --install-extensions)
-	if _, err := db.Exec("LOAD ducklake;"); err != nil {
-		return fmt.Errorf("failed to load ducklake extension (run homer-core --install-extensions first): %w", err)
-	}
-
-	// Load SQLite extension for the DuckLake catalog file
-	if _, err := db.Exec("LOAD sqlite;"); err != nil {
-		return fmt.Errorf("failed to load sqlite extension (run homer-core --install-extensions first): %w", err)
+	if err := loadLakeExtensions(db, mtw.config.CatalogType); err != nil {
+		return err
 	}
 	// Enable WAL mode for SQLite catalog to allow concurrent reads/writes
-	if err := EnableSQLiteWALMode(mtw.config.CatalogPath); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to enable WAL mode for SQLite catalog (may cause lock errors): %v", err))
-	}
-	// Drain the leaked inline-table backlog before DuckLake opens the catalog
-	// (upstream duckdb/ducklake#1065). Must run before ATTACH so we have
-	// exclusive access to the sqlite file. Non-fatal.
-	if n, err := GCOrphanInlineTables(mtw.config.CatalogPath); err != nil {
-		logger.Warn("DuckLake inline GC failed (non-fatal)", "err", err)
-	} else if n > 0 {
-		logger.Info("DuckLake inline GC: dropped empty ducklake_inlined_data_* tables (upstream #1065)", "dropped", n)
+	if mtw.config.CatalogType == CatalogSQLite {
+		if err := EnableSQLiteWALMode(mtw.config.CatalogPath); err != nil {
+			logger.Warn(fmt.Sprintf("Failed to enable WAL mode for SQLite catalog (may cause lock errors): %v", err))
+		}
+		// Drain the leaked inline-table backlog before DuckLake opens the catalog
+		// (upstream duckdb/ducklake#1065). Must run before ATTACH so we have
+		// exclusive access to the sqlite file. Non-fatal.
+		if n, err := GCOrphanInlineTables(mtw.config.CatalogPath); err != nil {
+			logger.Warn("DuckLake inline GC failed (non-fatal)", "err", err)
+		} else if n > 0 {
+			logger.Info("DuckLake inline GC: dropped empty ducklake_inlined_data_* tables (upstream #1065)", "dropped", n)
+		}
 	}
 
 	// Autofix the "Corrupt DuckLake - multiple snapshots returned" corruption
@@ -503,12 +474,13 @@ func (mtw *MultiTableWriter) connect() error {
 				"duplicate_table_names", res.DuplicateTableNames,
 				"catalog", mtw.config.CatalogPath)
 		}
-		// Non-INTEGER table_id values in ducklake_data_file (sipcapture/homer#900)
-		// abort DuckLake file-list resolution with a Mismatch Type Error. Auto-
-		// repair cannot rewrite those rows safely — rebuild from parquet.
+		// Non-INTEGER table_id values in ducklake_data_file (sipcapture/homer#900,
+		// #1048) abort DuckLake file-list resolution with a Mismatch Type Error.
+		// Auto-repair cannot rewrite those rows safely — rebuild from parquet.
 		if err == nil && res.CorruptDataFileTableIDs > 0 {
 			logger.Error("DuckLake catalog has corrupt ducklake_data_file.table_id values "+
-				"(expected INTEGER, found non-integer storage class such as a parquet path). "+
+				"(expected INTEGER, found another value such as a parquet path or a timestamp; "+
+				"this usually comes with SQLite page damage, check `sqlite3 CATALOG 'PRAGMA integrity_check'`). "+
 				"Lake queries will fail with 'Mismatch Type Error: Failed to get data file list'. "+
 				"Stop the writer and run `homer system --rebuild-catalog`.",
 				"corrupt_table_id_rows", res.CorruptDataFileTableIDs,
@@ -516,44 +488,18 @@ func (mtw *MultiTableWriter) connect() error {
 		}
 	}
 
-	// SET s3_* is applied per pooled connection by the connector init above.
-	if isS3Path(mtw.config.DataPath) {
-		if err := EnsureWriterS3Secret(db,
-			mtw.config.S3Region,
-			mtw.config.S3AccessKeyID,
-			mtw.config.S3SecretAccessKey,
-			mtw.config.S3Endpoint,
-			mtw.config.S3UseSSL,
-			mtw.config.S3URLStyle,
-		); err != nil {
-			return fmt.Errorf("failed to configure S3 secret for DuckLake: %w", err)
-		}
+	if err := configureLakeSecrets(db, mtw.config, "writer"); err != nil {
+		return err
 	}
 
-	if isAzurePath(mtw.config.DataPath) {
-		// Best-effort load, same contract as tiered storage's LOAD aws: a
-		// missing azure extension must not block startup for local/S3-only
-		// deployments, but this path only runs when DataPath is az://.
-		EnsureAzureCACertPath()
-		if _, err := db.Exec("LOAD azure;"); err != nil {
-			logger.Warn("DuckLake writer: failed to load azure extension (run --install-extensions)", "error", err)
-		}
-		if err := EnsureWriterAzureSecret(db,
-			mtw.config.AzureAccountName,
-			mtw.config.AzureAccountKey,
-			mtw.config.AzureConnectionString,
-			mtw.config.AzureEndpoint,
-		); err != nil {
-			return fmt.Errorf("failed to configure Azure secret for DuckLake: %w", err)
-		}
+	attachSQL, err := buildLakeAttachSQL(mtw.config)
+	if err != nil {
+		return err
 	}
-
-	// Build attach statement (SQLite catalog only)
-	attachSQL := mtw.buildAttachSQL()
-
 	if _, err := db.Exec(attachSQL); err != nil {
-		return fmt.Errorf("failed to attach ducklake: %w", err)
+		return CatalogError(mtw.config.CatalogPath, "attach", err)
 	}
+	mtw.releaseAttachMark = MarkCatalogAttached(mtw.config.CatalogPath, mtw.config.CatalogType)
 
 	logger.Info("DuckLake (multi-table) attached", "catalog", string(mtw.config.CatalogType), "data_path", mtw.config.DataPath)
 
@@ -576,11 +522,92 @@ func (mtw *MultiTableWriter) connect() error {
 }
 
 // buildAttachSQL returns the ATTACH statement for this writer's DuckLake catalog.
-func (mtw *MultiTableWriter) buildAttachSQL() string {
-	return fmt.Sprintf(
-		"ATTACH 'ducklake:sqlite:%s' AS %s (DATA_PATH '%s', AUTOMATIC_MIGRATION TRUE);",
-		mtw.config.CatalogPath, mtw.config.LakeName, mtw.config.DataPath,
+func (mtw *MultiTableWriter) buildAttachSQL() (string, error) {
+	return buildLakeAttachSQL(mtw.config)
+}
+
+func buildLakeAttachSQL(cfg Config) (string, error) {
+	return CatalogAttachSQL(cfg.CatalogType, cfg.CatalogPath, cfg.LakeName, cfg.DataPath, false)
+}
+
+// newLakeDuckDB opens an in-memory DuckDB instance whose pooled connections
+// replay the session-scoped SET s3_* settings. Without that, the pool can hand
+// out a fresh connection without them → intermittent S3 404 / NoSuchBucket.
+func newLakeDuckDB(cfg Config, poolConns int) (*sql.DB, error) {
+	s3Stmts := S3ClientSettingsSQL(
+		cfg.S3Region,
+		cfg.S3AccessKeyID,
+		cfg.S3SecretAccessKey,
+		cfg.S3Endpoint,
+		cfg.S3UseSSL,
+		cfg.S3URLStyle,
 	)
+	connector, err := duckdb.NewConnector("", func(execer driver.ExecerContext) error {
+		for _, stmt := range s3Stmts {
+			if _, err := execer.ExecContext(context.Background(), stmt, nil); err != nil {
+				return fmt.Errorf("duckdb conn init %s: %w", s3SettingName(stmt), err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open DuckDB: %w", err)
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(poolConns)
+	db.SetMaxIdleConns(poolConns)
+	return db, nil
+}
+
+// loadLakeExtensions loads DuckLake and the SQLite extension that backs the
+// catalog (both must be pre-installed via --install-extensions).
+func loadLakeExtensions(db *sql.DB, types ...CatalogType) error {
+	if _, err := db.Exec("LOAD ducklake;"); err != nil {
+		return fmt.Errorf("failed to load ducklake extension (run homer-core --install-extensions first): %w", err)
+	}
+	ext := "sqlite"
+	if len(types) > 0 && types[0] == CatalogPostgres {
+		ext = "postgres"
+	}
+	if _, err := db.Exec("LOAD " + ext + ";"); err != nil {
+		return fmt.Errorf("failed to load %s extension (run homer-core --install-extensions first): %w", ext, err)
+	}
+	return nil
+}
+
+// configureLakeSecrets creates the object-store secrets data_path needs.
+func configureLakeSecrets(db *sql.DB, cfg Config, who string) error {
+	if isS3Path(cfg.DataPath) {
+		if err := EnsureWriterS3Secret(db,
+			cfg.S3Region,
+			cfg.S3AccessKeyID,
+			cfg.S3SecretAccessKey,
+			cfg.S3Endpoint,
+			cfg.S3UseSSL,
+			cfg.S3URLStyle,
+		); err != nil {
+			return fmt.Errorf("failed to configure S3 secret for DuckLake: %w", err)
+		}
+	}
+
+	if isAzurePath(cfg.DataPath) {
+		// Best-effort load, same contract as tiered storage's LOAD aws: a
+		// missing azure extension must not block startup for local/S3-only
+		// deployments, but this path only runs when DataPath is az://.
+		EnsureAzureCACertPath()
+		if _, err := db.Exec("LOAD azure;"); err != nil {
+			logger.Warn("DuckLake "+who+": failed to load azure extension (run --install-extensions)", "error", err)
+		}
+		if err := EnsureWriterAzureSecret(db,
+			cfg.AzureAccountName,
+			cfg.AzureAccountKey,
+			cfg.AzureConnectionString,
+			cfg.AzureEndpoint,
+		); err != nil {
+			return fmt.Errorf("failed to configure Azure secret for DuckLake: %w", err)
+		}
+	}
+	return nil
 }
 
 // refreshCatalogCache drops DuckLake's in-memory snapshot/stats cache by
@@ -599,11 +626,15 @@ func (mtw *MultiTableWriter) refreshCatalogCache() error {
 	if mtw.db == nil {
 		return nil
 	}
+	attachSQL, err := mtw.buildAttachSQL()
+	if err != nil {
+		return err
+	}
 	if _, err := mtw.db.Exec(fmt.Sprintf("DETACH %s;", mtw.config.LakeName)); err != nil {
 		return fmt.Errorf("detach %s: %w", mtw.config.LakeName, err)
 	}
-	if _, err := mtw.db.Exec(mtw.buildAttachSQL()); err != nil {
-		return fmt.Errorf("re-attach %s: %w", mtw.config.LakeName, err)
+	if _, err := mtw.db.Exec(attachSQL); err != nil {
+		return CatalogError(mtw.config.CatalogPath, "re-attach "+mtw.config.LakeName, err)
 	}
 	if mtw.config.DataInliningRowLimit >= 0 {
 		_, _ = mtw.db.Exec(fmt.Sprintf(
@@ -644,6 +675,7 @@ func (mtw *MultiTableWriter) getOrCreateTable(key TableKey) (*TableWriter, error
 	if err != nil {
 		return nil, fmt.Errorf("failed to create table for %s: %w", key.String(), err)
 	}
+	tw.onFatalFlush = func(err error) { mtw.noteFlushError(tw, err) }
 
 	mtw.tables[key] = tw
 	logger.Info("Created new table", "table", tw.TableFQN())
@@ -677,7 +709,7 @@ func (mtw *MultiTableWriter) Start() {
 // starve compaction and amplify S3/catalog races.
 func (mtw *MultiTableWriter) flushQueueWorker() {
 	for job := range mtw.flushQueueCh {
-		job.tw.flushSlotDirect(job.slotIdx, &mtw.catalogMu)
+		_ = job.tw.flushSlotDirect(job.slotIdx, &mtw.catalogMu)
 		mtw.flushQueueWg.Done()
 	}
 }
@@ -743,12 +775,7 @@ func (mtw *MultiTableWriter) flushAll() {
 	if mtw.flushQueueCh != nil {
 		// Centralized flush queue: swap buffers, then enqueue INSERT jobs.
 		for _, tw := range tables {
-			if err := tw.flushBatch(); err != nil {
-				logger.Warn(fmt.Sprintf("Failed to drain batch before swap for %s: %v", tw.tableFQN, err))
-			}
-			old := int(tw.activeIdx.Load())
-			next := 1 - old
-			tw.activeIdx.Store(int32(next))
+			old := tw.swapBuffer()
 			mtw.flushQueueWg.Add(1)
 			mtw.flushQueueCh <- centralFlushJob{tw: tw, slotIdx: old}
 		}
@@ -781,12 +808,16 @@ func (mtw *MultiTableWriter) Stop() error {
 		for _, tw := range mtw.tables {
 			if err := tw.Close(); err != nil {
 				logger.Warn(fmt.Sprintf("failed to close table writer %s: %v", tw.TableFQN(), err))
+				closeErr = errors.Join(closeErr, err)
 			}
 		}
 		mtw.mu.RUnlock()
 
 		if mtw.db != nil {
-			closeErr = mtw.db.Close()
+			closeErr = errors.Join(closeErr, mtw.db.Close())
+		}
+		if mtw.releaseAttachMark != nil {
+			mtw.releaseAttachMark()
 		}
 
 		// Release the exclusive catalog lock last, after the DB is closed.

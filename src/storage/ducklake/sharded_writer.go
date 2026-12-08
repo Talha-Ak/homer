@@ -20,38 +20,59 @@ import (
 //
 // For reads, all shards are queried and results merged via UNION ALL.
 type ShardedWriter struct {
-	shards []*MultiTableWriter
-	count  int
-	next   atomic.Uint64
-	config Config
+	shards  []*MultiTableWriter
+	count   int
+	next    atomic.Uint64
+	config  Config
+	failure *instanceFailure // shared by every shard (see Invalidated)
 }
 
 // NewShardedWriter creates N MultiTableWriter shards. Each shard gets its own
-// catalog file (e.g. homer_catalog_0.sqlite, homer_catalog_1.sqlite) and lake name
+// catalog file or PostgreSQL database (suffixed _0, _1, ...) and lake name
 // (homer_lake_0, homer_lake_1) but shares the same data directory.
 func NewShardedWriter(config Config) (*ShardedWriter, error) {
+	ct, err := ResolveCatalogType(config.CatalogType, config.CatalogPath)
+	if err != nil {
+		return nil, err
+	}
+	config.CatalogType = ct
 	n := config.ShardCount
 	if n <= 0 {
 		n = 1
 	}
 
 	sw := &ShardedWriter{
-		shards: make([]*MultiTableWriter, n),
-		count:  n,
-		config: config,
+		shards:  make([]*MultiTableWriter, n),
+		count:   n,
+		config:  config,
+		failure: newInstanceFailure(),
 	}
 
 	for i := 0; i < n; i++ {
 		shardCfg := config
 		if n > 1 {
-			shardCfg.CatalogPath = shardCatalogPath(config.CatalogPath, i)
+			if config.CatalogType == CatalogPostgres {
+				var err error
+				shardCfg.CatalogPath, err = suffixedPostgresCatalog(config.CatalogPath, fmt.Sprint(i))
+				if err != nil {
+					for j := 0; j < i; j++ {
+						_ = sw.shards[j].Stop()
+					}
+					return nil, err
+				}
+			} else {
+				shardCfg.CatalogPath = shardCatalogPath(config.CatalogPath, i)
+			}
 			shardCfg.LakeName = fmt.Sprintf("%s_%d", config.LakeName, i)
 			shardCfg.DataPath = config.DataPath
+			if config.CatalogType == CatalogPostgres && config.TuningTempDirectory != "" {
+				shardCfg.TuningTempDirectory = filepath.Join(config.TuningTempDirectory, fmt.Sprintf("shard_%d", i))
+			}
 		}
 		// ShardCount=1 inside each shard to avoid recursion
 		shardCfg.ShardCount = 1
 
-		mtw, err := NewMultiTableWriter(shardCfg)
+		mtw, err := newMultiTableWriter(shardCfg, sw.failure)
 		if err != nil {
 			// Clean up already-created shards
 			for j := 0; j < i; j++ {
@@ -96,6 +117,13 @@ func (sw *ShardedWriter) WriteRecord(key TableKey, values []interface{}) error {
 	idx := sw.next.Add(1) - 1
 	shard := sw.shards[idx%uint64(sw.count)]
 	return shard.WriteRecord(key, values)
+}
+
+// Invalidated returns a channel that receives one error when a fatal DuckDB
+// error has invalidated the instance of any shard (see
+// MultiTableWriter.Invalidated).
+func (sw *ShardedWriter) Invalidated() <-chan error {
+	return sw.failure.ch
 }
 
 // Shards returns all underlying MultiTableWriter instances (for reader access).

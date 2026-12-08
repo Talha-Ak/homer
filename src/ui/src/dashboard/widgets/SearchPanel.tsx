@@ -37,6 +37,7 @@ import {
 import { getMergedFields, useMappings } from '@/hooks/useMappings'
 import { useNodeAliasOptions } from '@/hooks/useNodeAliasOptions'
 import { buildSearchDeepLinkURL } from '../searchDeepLink'
+import { assignLegacyMethodFilter } from './searchMethodFilter'
 
 const METHOD_OPTIONS = [
   ['', 'Any'], ['INVITE', 'INVITE'], ['ACK', 'ACK'], ['BYE', 'BYE'],
@@ -462,7 +463,7 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
       // Legacy static mode
       const protoType = form.proto_type ? Number(form.proto_type) : 0
       filter = { proto_type: isNaN(protoType) ? 0 : protoType, event_type: form.event_type }
-      if (form.method) filter.method = form.method
+      assignLegacyMethodFilter(filter, form.method)
       if (form.call_id) filter.call_id = form.call_id
       if (form.from_user) filter.from_user = form.from_user
       if (form.to_user) filter.to_user = form.to_user
@@ -551,6 +552,7 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
         id={`sp-${id}`}
         type={type}
         placeholder={placeholder}
+        title={type === 'text' ? 'Separate multiple values with semicolon (;). Use % as a wildcard.' : undefined}
         value={form[id] || ''}
         onChange={(e) => handleChange(id, e.target.value)}
         className="h-7 text-xs"
@@ -558,24 +560,30 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
     </div>
   )
 
-  const selectField = (id, label, options) => (
-    <div className="grid gap-1" key={id}>
-      <Label htmlFor={`sp-${id}`} className="text-[11px] text-muted-foreground">{label}</Label>
-      <Select
-        value={form[id] || '__any'}
-        onValueChange={(v) => handleChange(id, v === '__any' ? '' : v)}
-      >
-        <SelectTrigger id={`sp-${id}`} className="h-7 text-xs">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map(([v, l]) => (
-            <SelectItem key={v || '__any'} value={v || '__any'}>{l}</SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    </div>
-  )
+  const selectField = (id, label, options) => {
+    // method defaults to [] (multiselect store shape). Radix Select needs a string;
+    // an empty array is truthy and would not show "Any".
+    const raw = form[id]
+    const value = typeof raw === 'string' && raw !== '' ? raw : '__any'
+    return (
+      <div className="grid gap-1" key={id}>
+        <Label htmlFor={`sp-${id}`} className="text-[11px] text-muted-foreground">{label}</Label>
+        <Select
+          value={value}
+          onValueChange={(v) => handleChange(id, v === '__any' ? '' : v)}
+        >
+          <SelectTrigger id={`sp-${id}`} className="h-7 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {options.map(([v, l]) => (
+              <SelectItem key={v || '__any'} value={v || '__any'}>{l}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+    )
+  }
 
   const nodeSelectField = (id = 'node', label = 'Node') => {
     if (!nodeAliasOptionsLoading && nodeAliasOptions.length === 0) {
@@ -816,8 +824,8 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
               : (
                 <>
                   {textField('call_id', 'Call-ID', 'text', 'SIP Call-ID')}
-                  {textField('from_user', 'From', 'text', 'Caller')}
-                  {textField('to_user', 'To', 'text', 'Callee')}
+                  {textField('from_user', 'From', 'text', 'alice;+49211…')}
+                  {textField('to_user', 'To', 'text', '110;112')}
                   {selectField('method', 'Method', METHOD_OPTIONS)}
                   {selectField('event_type', 'Event', EVENT_OPTIONS)}
                   {selectField('proto_type', 'Protocol', PROTO_OPTIONS)}
