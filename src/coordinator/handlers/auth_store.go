@@ -12,14 +12,67 @@ import (
 	"time"
 )
 
+// An entry in these stores is removed when it is used. One that is never used
+// (an abandoned OAuth login, the logout of a session nobody presents again)
+// used to stay in memory until restart, and GET /auth/oauth2/{provider}/redirect
+// adds one without authentication. Writes now sweep expired entries at most
+// once per storeSweepInterval. Stores of pending logins are also capped at
+// maxPendingEntries; when full, the entry closest to expiry makes room.
+const (
+	storeSweepInterval = time.Minute
+	maxPendingEntries  = 10000
+)
+
+type storeSweeper struct {
+	last time.Time
+}
+
+// due reports whether a write should sweep now: the interval passed, or the
+// store reached its cap.
+func (s *storeSweeper) due(now time.Time, size int) bool {
+	if size < maxPendingEntries && now.Sub(s.last) < storeSweepInterval {
+		return false
+	}
+	s.last = now
+	return true
+}
+
+func sweepExpired[V any](m map[string]V, now time.Time, expires func(V) time.Time) {
+	for key, value := range m {
+		if at := expires(value); !at.IsZero() && now.After(at) {
+			delete(m, key)
+		}
+	}
+}
+
+// makeRoom keeps a capped store below maxPendingEntries before an insert.
+func makeRoom[V any](m map[string]V, expires func(V) time.Time) {
+	for len(m) >= maxPendingEntries {
+		var oldest string
+		var oldestAt time.Time
+		found := false
+		for key, value := range m {
+			if at := expires(value); !found || at.Before(oldestAt) {
+				oldest, oldestAt, found = key, at, true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(m, oldest)
+	}
+}
+
 type sessionEntry struct {
 	expiresAt time.Time
 }
 
-// SessionStore keeps revoked session IDs in memory
+// SessionStore keeps revoked session IDs in memory. It is never capped: a
+// revocation dropped early would make a logged-out session valid again.
 type SessionStore struct {
 	mu      sync.Mutex
 	entries map[string]sessionEntry
+	sweeper storeSweeper
 }
 
 func NewSessionStore() *SessionStore {
@@ -34,6 +87,9 @@ func (s *SessionStore) Revoke(sessionID string, expiresAt time.Time) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now := time.Now(); s.sweeper.due(now, 0) {
+		sweepExpired(s.entries, now, func(e sessionEntry) time.Time { return e.expiresAt })
+	}
 	s.entries[sessionID] = sessionEntry{expiresAt: expiresAt}
 }
 
@@ -55,8 +111,7 @@ func (s *SessionStore) IsRevoked(sessionID string) bool {
 }
 
 type oneTimeEntry struct {
-	username  string
-	isAdmin   bool
+	login     sharedLogin
 	expiresAt time.Time
 }
 
@@ -64,6 +119,7 @@ type oneTimeEntry struct {
 type OneTimeTokenStore struct {
 	mu      sync.Mutex
 	entries map[string]oneTimeEntry
+	sweeper storeSweeper
 }
 
 func NewOneTimeTokenStore() *OneTimeTokenStore {
@@ -72,16 +128,21 @@ func NewOneTimeTokenStore() *OneTimeTokenStore {
 	}
 }
 
-func (s *OneTimeTokenStore) Put(token, username string, isAdmin bool, ttl time.Duration) {
+func (s *OneTimeTokenStore) Put(token string, login sharedLogin, ttl time.Duration) {
 	if token == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
+	expires := func(e oneTimeEntry) time.Time { return e.expiresAt }
+	if s.sweeper.due(now, len(s.entries)) {
+		sweepExpired(s.entries, now, expires)
+		makeRoom(s.entries, expires)
+	}
 	s.entries[token] = oneTimeEntry{
-		username:  username,
-		isAdmin:   isAdmin,
-		expiresAt: time.Now().Add(ttl),
+		login:     login,
+		expiresAt: now.Add(ttl),
 	}
 }
 
@@ -97,8 +158,11 @@ type oauthLinkPending struct {
 	Display        string
 	StaffAdmin     bool
 	AllowProvision bool
-	Attempts       int
-	ExpiresAt      time.Time
+	// Binding is the SHA-256 of the flow cookie of the browser that completed
+	// the OAuth callback. Only that browser may present the link token.
+	Binding   string
+	Attempts  int
+	ExpiresAt time.Time
 }
 
 // OAuthLinkStore keeps password-proof link tokens in memory.
@@ -106,6 +170,7 @@ type oauthLinkPending struct {
 type OAuthLinkStore struct {
 	mu      sync.Mutex
 	entries map[string]oauthLinkPending
+	sweeper storeSweeper
 }
 
 func NewOAuthLinkStore() *OAuthLinkStore {
@@ -116,10 +181,16 @@ func (s *OAuthLinkStore) Put(token string, entry oauthLinkPending, ttl time.Dura
 	if s == nil || token == "" {
 		return
 	}
-	entry.ExpiresAt = time.Now().Add(ttl)
+	now := time.Now()
+	entry.ExpiresAt = now.Add(ttl)
 	entry.Attempts = 0
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	expires := func(e oauthLinkPending) time.Time { return e.ExpiresAt }
+	if s.sweeper.due(now, len(s.entries)) {
+		sweepExpired(s.entries, now, expires)
+		makeRoom(s.entries, expires)
+	}
 	s.entries[token] = entry
 }
 
@@ -181,19 +252,19 @@ func (s *OAuthLinkStore) RecordFailure(token string) (remaining int, ok bool) {
 	return maxOAuthLinkAttempts - entry.Attempts, true
 }
 
-func (s *OneTimeTokenStore) Consume(token string) (string, bool, bool) {
+func (s *OneTimeTokenStore) Consume(token string) (sharedLogin, bool) {
 	if token == "" {
-		return "", false, false
+		return sharedLogin{}, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[token]
 	if !ok {
-		return "", false, false
+		return sharedLogin{}, false
 	}
 	delete(s.entries, token)
 	if time.Now().After(entry.expiresAt) {
-		return "", false, false
+		return sharedLogin{}, false
 	}
-	return entry.username, entry.isAdmin, true
+	return entry.login, true
 }

@@ -8,6 +8,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -75,6 +76,9 @@ type UserProfileV4 struct {
 	Admin              bool   `json:"admin,omitempty"`
 	ExternalAuth       bool   `json:"external_auth,omitempty"`
 	ExternalProfile    string `json:"external_profile,omitempty"`
+	// RawSQL tells the UI whether this account may send SQL of its own
+	// (coordinator.raw_sql), so it can leave out what would be refused.
+	RawSQL bool `json:"raw_sql"`
 }
 
 // MePatchRequest is the body for PATCH /api/v4/me (Profile panel).
@@ -82,6 +86,8 @@ type MePatchRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Name     string `json:"name"`
+	// CurrentPassword confirms a new password or a new email address.
+	CurrentPassword string `json:"current_password"`
 }
 
 type UserProfileResponseV4 struct {
@@ -112,13 +118,18 @@ func (h *AuthHandler) V4CreateSession(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid authentication type")
 	}
 
+	if loginThrottled(c, h.logins, req.Username) {
+		return writeLoginThrottled(c)
+	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
+		h.loginFailed(c, req.Username, authErr)
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid credentials")
 	}
+	h.logins.succeeded(req.Username, c.RealIP())
 
 	mustChange := passwordhash.IsDisallowedDefaultHash(user.PasswordHash)
-	token, _, err := h.generateSessionToken(user.Username, user.IsAdmin, mustChange, user.AuthSource, user.ExternalID)
+	token, _, err := h.generateSessionToken(c.Request().Context(), user.Username, user.IsAdmin, mustChange, user.AuthSource, user.ExternalID)
 	if err != nil {
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 	}
@@ -254,15 +265,20 @@ func (h *AuthHandler) V4OAuth2TokenExchange(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Token is required")
 	}
 
-	username, isAdmin, ok := h.consumeOneTimeToken(c, req.Token)
+	// The token is spent either way. One presented by a browser other than the
+	// one that signed in at the IdP was handed over, so it must not stay valid.
+	login, ok := h.consumeOneTimeToken(c, req.Token)
 	if !ok {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid or expired token")
 	}
-	return h.writeOAuthLogin(c, username, isAdmin)
+	if !h.oauthFlowMatches(c, login.Binding) {
+		return writeError(c, http.StatusUnauthorized, "Unauthorized", oauthOtherBrowserMessage)
+	}
+	return h.writeOAuthLogin(c, login.Username, login.Admin)
 }
 
 func (h *AuthHandler) writeOAuthLogin(c echo.Context, username string, isAdmin bool) error {
-	jwtToken, _, err := h.generateSessionToken(username, isAdmin, false, services.AuthSourceOAuth, "")
+	jwtToken, _, err := h.generateSessionToken(c.Request().Context(), username, isAdmin, false, services.AuthSourceOAuth, "")
 	if err != nil {
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 	}
@@ -346,6 +362,13 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 	if dbUser == nil {
 		return writeError(c, http.StatusForbidden, "Forbidden", "Profile updates are not available for external authentication accounts")
 	}
+	// The forced change of the historical default password is exempt: that
+	// password is public, and the session was opened with it a moment ago.
+	if !claims.MustChangePassword {
+		if status, detail := confirmCurrentPassword(c, h.logins, h.userService, dbUser, email, password, req.CurrentPassword); status != 0 {
+			return writeError(c, status, http.StatusText(status), detail)
+		}
+	}
 
 	updated, err := h.userService.UpdateUser(c.Request().Context(), dbUser.ID, email, password, name, nil, nil)
 	if err != nil {
@@ -354,6 +377,9 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 		}
 		if err == passwordhash.ErrDefaultSipcapturePassword {
 			return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
+		}
+		if errors.Is(err, services.ErrEmptyPassword) {
+			return writeError(c, http.StatusBadRequest, "Bad Request", "Password must not be empty")
 		}
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to update profile")
 	}
@@ -371,7 +397,7 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 				return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to revoke session")
 			}
 		}
-		newToken, _, err := h.generateSessionToken(claims.Username, claims.Admin, false, claims.AuthSource, claims.ExternalID)
+		newToken, _, err := h.generateSessionToken(c.Request().Context(), claims.Username, claims.Admin, false, claims.AuthSource, claims.ExternalID)
 		if err != nil {
 			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 		}
@@ -430,6 +456,7 @@ func (h *AuthHandler) buildUserProfileV4(c echo.Context, claims *JWTClaims) User
 		Admin:              claims.Admin,
 		MustChangePassword: claims.MustChangePassword,
 		Group:              "user",
+		RawSQL:             h.rawSQL.everyone || claims.Admin,
 	}
 	if claims.Admin {
 		profile.Group = "admin"

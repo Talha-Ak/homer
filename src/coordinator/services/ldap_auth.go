@@ -60,14 +60,14 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 
 	conn, err := s.dial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrAuthBackendUnavailable, err)
 	}
 	defer conn.Close()
 
 	if !s.cfg.Anonymous {
 		if s.cfg.BindDN != "" && s.cfg.BindPassword != "" {
 			if err := conn.Bind(s.cfg.BindDN, s.cfg.BindPassword); err != nil {
-				return nil, fmt.Errorf("ldap bind (service account): %w", err)
+				return nil, fmt.Errorf("%w: ldap bind (service account): %v", ErrAuthBackendUnavailable, err)
 			}
 		}
 
@@ -81,7 +81,7 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 			nil,
 		))
 		if err != nil {
-			return nil, fmt.Errorf("ldap user search: %w", err)
+			return nil, fmt.Errorf("%w: ldap user search: %v", ErrAuthBackendUnavailable, err)
 		}
 		if len(sr.Entries) < 1 {
 			return nil, fmt.Errorf("invalid credentials")
@@ -144,7 +144,7 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 	if s.cfg.UserDN == "" {
 		return nil, fmt.Errorf("ldap anonymous mode requires user_dn")
 	}
-	userDN := fmt.Sprintf(s.cfg.UserDN, username)
+	userDN := anonymousBindDN(s.cfg.UserDN, username)
 	if err := conn.Bind(userDN, password); err != nil {
 		return nil, fmt.Errorf("invalid credentials")
 	}
@@ -236,4 +236,12 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// anonymousBindDN fills the user_dn template with the login name as one
+// attribute value. Unescaped, the name "svc,ou=services" in
+// "uid=%s,ou=people,dc=example,dc=com" binds an entry of another branch than
+// the one the template names.
+func anonymousBindDN(template, username string) string {
+	return fmt.Sprintf(template, ldap.EscapeDN(username))
 }

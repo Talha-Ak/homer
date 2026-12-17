@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -28,6 +29,9 @@ import (
 
 // AuthHandler handles authentication-related API endpoints
 type AuthHandler struct {
+	// rawSQL is coordinator.raw_sql, reported to the UI in GET /api/v4/me.
+	rawSQL rawSQLAccess
+
 	runtimeState   runtimeStateStore
 	revocations    revocationCache
 	jwtSecret      string
@@ -38,19 +42,23 @@ type AuthHandler struct {
 	cookieSecure   *bool
 	// trustedOrigins holds normalized coordinator.jwt.cookie_trusted_origins.
 	trustedOrigins map[string]struct{}
-	userService    *services.UserService
-	ldapAuth       ldapDirectory
-	sessionStore   *SessionStore
-	oneTimeStore   *OneTimeTokenStore
-	oauthLink      *OAuthLinkStore
-	avatarStore    *AvatarStore
-	providers      []OAuthProvider
-	oauthState     *OAuthStateStore
+	// oauthBrowserBinding is coordinator.jwt.oauth_browser_binding (default true).
+	oauthBrowserBinding bool
+	userService         *services.UserService
+	ldapAuth            ldapDirectory
+	sessionStore        *SessionStore
+	oneTimeStore        *OneTimeTokenStore
+	oauthLink           *OAuthLinkStore
+	avatarStore         *AvatarStore
+	providers           []OAuthProvider
+	oauthState          *OAuthStateStore
 
 	authTokenSvc *services.AuthTokenService
 	apiSettings  config.APISettingsConfig
 	// fallbackAuthType is coordinator.auth.fallback_auth_type (internal|ldap); empty disables.
 	fallbackAuthType string
+	// logins limits failed password attempts (coordinator.auth.login_max_failures).
+	logins *loginThrottle
 	// disablePasswordLogin is coordinator.auth.disable_password_login (OAuth-only UI/API).
 	disablePasswordLogin bool
 	// internalPosition and ldapPosition order the password methods in
@@ -117,8 +125,13 @@ func NewAuthHandlerWithUserService(
 			slog.Warn("ignoring invalid coordinator.jwt.cookie_trusted_origins entry", "origin", o, "error", err)
 		}
 	}
+	oauthBrowserBinding := true
+	if jwtCookie.OAuthBrowserBinding != nil {
+		oauthBrowserBinding = *jwtCookie.OAuthBrowserBinding
+	}
 	return &AuthHandler{
 		trustedOrigins:       trustedOrigins,
+		oauthBrowserBinding:  oauthBrowserBinding,
 		jwtSecret:            secret,
 		expireHours:          expireHours,
 		cookieEnable:         cookieEnable,
@@ -139,7 +152,15 @@ func NewAuthHandlerWithUserService(
 		disablePasswordLogin: disablePasswordLogin,
 		internalPosition:     0,
 		ldapPosition:         1,
+		logins:               newLoginThrottle(0),
 	}
+}
+
+// SetLoginMaxFailures sets coordinator.auth.login_max_failures: the failed
+// password attempts one client may make against one username in five minutes.
+// Zero keeps DefaultLoginMaxFailures and a negative value removes the limit.
+func (h *AuthHandler) SetLoginMaxFailures(max int) {
+	h.logins = newLoginThrottle(max)
 }
 
 // SetPasswordLoginPositions sets the discovery order of the internal and LDAP
@@ -183,17 +204,36 @@ func (h *AuthHandler) authenticatePasswordWithFallback(ctx context.Context, user
 		chain = append(chain, fb)
 	}
 	var lastErr error
+	unavailable := false
 	for _, t := range chain {
 		u, err := h.tryPasswordBackend(ctx, username, password, t)
 		if err == nil && u != nil {
 			return u, nil
+		}
+		if errors.Is(err, services.ErrAuthBackendUnavailable) {
+			unavailable = true
 		}
 		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("invalid credentials")
 	}
+	// One backend that did not answer leaves open whether the password was
+	// right, whatever the other one said.
+	if unavailable && !errors.Is(lastErr, services.ErrAuthBackendUnavailable) {
+		lastErr = fmt.Errorf("%w: %v", services.ErrAuthBackendUnavailable, lastErr)
+	}
 	return nil, lastErr
+}
+
+// loginFailed counts a refused password login, unless the password could not
+// be checked at all: a directory that is down must not lock the accounts of
+// the people who keep trying.
+func (h *AuthHandler) loginFailed(c echo.Context, username string, authErr error) {
+	if errors.Is(authErr, services.ErrAuthBackendUnavailable) {
+		return
+	}
+	h.logins.failed(username, c.RealIP())
 }
 
 // LoginRequest represents the login request body
@@ -231,6 +271,9 @@ type JWTClaims struct {
 	AuthSource string `json:"auth_source,omitempty"`
 	// ExternalID is an immutable directory identifier. For LDAP it is the user DN.
 	ExternalID string `json:"external_id,omitempty"`
+	// SessionEpoch is users.session_epoch at the time the token was issued.
+	// The session ends when the account moves to another epoch.
+	SessionEpoch int64 `json:"sep,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -266,16 +309,23 @@ func (h *AuthHandler) Login(c echo.Context) error {
 		})
 	}
 
+	if loginThrottled(c, h.logins, req.Username) {
+		return c.JSON(http.StatusTooManyRequests, map[string]interface{}{
+			"error": tooManyLoginAttempts,
+		})
+	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
+		h.loginFailed(c, req.Username, authErr)
 		return c.JSON(http.StatusUnauthorized, map[string]interface{}{
 			"error": "Invalid credentials",
 		})
 	}
+	h.logins.succeeded(req.Username, c.RealIP())
 
 	// Generate JWT token. The source is the backend that succeeded, including
 	// fallback, not the type the client asked for.
-	token, _, err := h.generateSessionToken(user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash), user.AuthSource, user.ExternalID)
+	token, _, err := h.generateSessionToken(c.Request().Context(), user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash), user.AuthSource, user.ExternalID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]interface{}{
 			"error": "Failed to generate token",
@@ -371,7 +421,7 @@ func (h *AuthHandler) JWTMiddleware() echo.MiddlewareFunc {
 					"error": "Invalid token",
 				})
 			}
-			if src == authSourceCookie && isMutatingHTTPMethod(c.Request().Method) && !h.validateCSRFForCookieAuth(c) {
+			if src == authSourceCookie && cookieAuthNeedsOriginCheck(c.Request()) && !h.validateCSRFForCookieAuth(c) {
 				return c.JSON(http.StatusForbidden, map[string]interface{}{
 					"error": "CSRF validation failed",
 				})
@@ -385,6 +435,13 @@ func (h *AuthHandler) JWTMiddleware() echo.MiddlewareFunc {
 				if revoked {
 					return c.JSON(http.StatusUnauthorized, map[string]interface{}{"error": "Token revoked"})
 				}
+			}
+			ended, err := h.sessionAccountEnded(c, claims)
+			if err != nil {
+				return c.JSON(http.StatusServiceUnavailable, map[string]interface{}{"error": "Account lookup unavailable"})
+			}
+			if ended {
+				return c.JSON(http.StatusUnauthorized, map[string]interface{}{"error": "Session ended"})
 			}
 
 			c.Set("user", token)
@@ -409,13 +466,13 @@ func ldapDirectoryOrNil(svc *services.LDAPAuthService) ldapDirectory {
 
 // generateToken generates a local-account JWT and returns token + sessionId.
 func (h *AuthHandler) generateToken(username string, admin bool, mustChangePassword bool) (string, string, error) {
-	return h.generateSessionToken(username, admin, mustChangePassword, "", "")
+	return h.generateSessionToken(context.Background(), username, admin, mustChangePassword, "", "")
 }
 
 // generateSessionToken generates a JWT for the backend that authenticated the user.
 // authSource "internal" is stored as empty so older local tokens and new ones match.
 // externalID is recorded only for LDAP (the directory DN).
-func (h *AuthHandler) generateSessionToken(username string, admin bool, mustChangePassword bool, authSource, externalID string) (string, string, error) {
+func (h *AuthHandler) generateSessionToken(ctx context.Context, username string, admin bool, mustChangePassword bool, authSource, externalID string) (string, string, error) {
 	sessionID := newSessionID()
 	if authSource == services.AuthSourceInternal {
 		authSource = ""
@@ -423,12 +480,17 @@ func (h *AuthHandler) generateSessionToken(username string, admin bool, mustChan
 	if authSource != services.AuthSourceLDAP {
 		externalID = ""
 	}
+	epoch, err := h.sessionEpochFor(ctx, username, authSource)
+	if err != nil {
+		return "", "", err
+	}
 	claims := &JWTClaims{
 		Username:           username,
 		Admin:              admin,
 		MustChangePassword: mustChangePassword,
 		AuthSource:         authSource,
 		ExternalID:         externalID,
+		SessionEpoch:       epoch,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        sessionID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Duration(h.expireHours) * time.Hour)),
@@ -471,13 +533,28 @@ func (h *AuthHandler) authenticateWithAuthTokenHeader(c echo.Context) bool {
 	if err != nil || item == nil {
 		return false
 	}
-	c.Set("user", h.jwtTokenFromAuthTokenItem(item))
+	token := h.jwtTokenFromAuthTokenItem(item)
+	// A disabled account cannot keep working through the tokens it issued.
+	if disabled, err := h.apiTokenAccountDisabled(c, apiTokenCreator(item)); err != nil || disabled {
+		return false
+	}
+	c.Set("user", token)
 	return true
 }
 
 type authTokenUserObject struct {
 	Username  string `json:"username"`
 	UserGroup string `json:"user_group"`
+}
+
+// apiTokenCreator is the username recorded when the token was created, or
+// empty when the token does not name one.
+func apiTokenCreator(item *services.AuthTokenItem) string {
+	var uo authTokenUserObject
+	if len(item.UserObject) > 0 && json.Unmarshal(item.UserObject, &uo) == nil && strings.TrimSpace(uo.Username) != "" {
+		return strings.TrimSpace(uo.Username)
+	}
+	return strings.TrimSpace(item.CreatorGUID)
 }
 
 func (h *AuthHandler) jwtTokenFromAuthTokenItem(item *services.AuthTokenItem) *jwt.Token {

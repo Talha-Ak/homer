@@ -5,8 +5,10 @@ package sqlvalidator
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ---- Token types -----------------------------------------------------------
@@ -14,174 +16,400 @@ import (
 type tokenKind int
 
 const (
-	tkIdent  tokenKind = iota // identifier or keyword
-	tkString                  // single-quoted string literal
-	tkNumber                  // numeric literal
-	tkOp                      // operator or punctuation (+, -, *, /, =, <, >, etc.)
-	tkSemi                    // semicolon
-	tkLParen                  // (
-	tkRParen                  // )
-	tkComma                   // ,
-	tkDot                     // .
-	tkStar                    // * (outside of string)
+	tkIdent   tokenKind = iota // identifier or keyword
+	tkString                   // single-quoted string literal
+	tkNumber                   // numeric literal
+	tkOp                       // operator or punctuation (+, -, *, /, =, <, >, etc.)
+	tkSemi                     // semicolon
+	tkLParen                   // (
+	tkRParen                   // )
+	tkComma                    // ,
+	tkDot                      // .
+	tkStar                     // * (outside of string)
+	tkInvalid                  // a character or text that cannot be part of SQL
 )
 
 type token struct {
 	kind  tokenKind
 	value string // original text
 	upper string // uppercased (for ident/keyword comparison)
+	pos   int    // index of the first character, in runes
 }
 
 // ---- Lexer -----------------------------------------------------------------
 
+// The lexer has to end every string, identifier and comment exactly where
+// DuckDB ends it. Where it ends one later than DuckDB, the text in between is
+// run by the engine and never checked here. The rules below follow DuckDB's
+// scanner (libpg_query scan.l) and Parser::StripUnicodeSpaces:
+//
+//   - `$` continues an identifier, so `x$$` is a name and opens no string
+//   - a line comment ends at LF or at CR
+//   - block comments nest: `/* /* */ ' */` is one comment
+//   - `e'...'` takes backslash escapes, `\'` included, and so does a string
+//     joined to it on a later line (`e'a'<line break>'b\''`); every other
+//     string ends at the first quote that is not doubled
+//   - `1e` followed by anything but an exponent is the number 1 and the
+//     start of the next token; `1_000` is one number
+//   - `$1` is a parameter and ends at the last digit, `$name` ends before
+//     the next `$`
+//   - every character above ASCII continues an identifier
+//
+// Outside quotes, characters that have no place in SQL are returned as
+// tkInvalid and the validators refuse the statement. The Unicode spaces
+// (duckSpace) are among them. DuckDB turns them into spaces before parsing,
+// but it finds the quoted parts of the statement with a scanner of its own,
+// and that one loses track at the `$` closing a dollar-quoted string, in an
+// escape string and in a block comment. Whether such a character ends up as a
+// space or as part of a name cannot be told from here.
+
+// duckSpace reports the characters DuckDB replaces with a space before
+// parsing.
+func duckSpace(r rune) bool {
+	switch {
+	case r == '\u00a0', r >= '\u2000' && r <= '\u200b', r == '\u202f',
+		r == '\u205f', r == '\u2060', r == '\u3000', r == '\ufeff':
+		return true
+	}
+	return false
+}
+
+func isSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f'
+}
+
+func isDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+// isIdentStart follows DuckDB for ASCII. Above ASCII DuckDB takes any byte;
+// here letters, digits and combining marks are names and the rest is refused.
+func isIdentStart(r rune) bool {
+	if r < 0x80 {
+		return r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+	}
+	return !duckSpace(r) && (unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r))
+}
+
+func isIdentPart(r rune) bool {
+	return isIdentStart(r) || isDigit(r) || r == '$'
+}
+
+// foldIdent gives the form names are compared in. Lower then upper maps the
+// characters that only one direction folds to ASCII (K, ſ, ı, İ) to their
+// ASCII letter, so a name cannot differ from a blocked one by such a character
+// alone.
+func foldIdent(s string) string {
+	return strings.ToUpper(strings.ToLower(s))
+}
+
+// quotedEnd returns the index just after the quoted text opening at
+// runes[i]. A doubled quote is part of the text, and with backslash set so is
+// a backslash with the character after it. Unclosed text runs to the end and
+// closed is false.
+func quotedEnd(runes []rune, i int, backslash bool) (end int, closed bool) {
+	quote := runes[i]
+	n := len(runes)
+	i++
+	for i < n {
+		switch {
+		case backslash && runes[i] == '\\':
+			i += 2
+		case runes[i] == quote:
+			if i+1 < n && runes[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		default:
+			i++
+		}
+	}
+	return n, false
+}
+
+// blockCommentEnd returns the index just after the block comment opening at
+// runes[i]. Block comments nest. An unclosed one runs to the end and closed
+// is false.
+func blockCommentEnd(runes []rune, i int) (end int, closed bool) {
+	n := len(runes)
+	depth := 0
+	for i+1 < n {
+		switch {
+		case runes[i] == '/' && runes[i+1] == '*':
+			depth++
+			i += 2
+		case runes[i] == '*' && runes[i+1] == '/':
+			depth--
+			i += 2
+			if depth == 0 {
+				return i, true
+			}
+		default:
+			i++
+		}
+	}
+	return n, false
+}
+
+// continuedQuote reports whether the string that closed just before
+// runes[i] goes on: SQL joins `'a'` and `'b'` when only whitespace with a
+// line break lies between them, and line comments count as whitespace there.
+// It returns the index of the quote that opens the next part and whether a
+// comment was passed.
+func continuedQuote(runes []rune, i int) (next int, comment, ok bool) {
+	n := len(runes)
+	lineComment := func() bool {
+		if i+1 < n && runes[i] == '-' && runes[i+1] == '-' {
+			for i < n && runes[i] != '\n' && runes[i] != '\r' {
+				i++
+			}
+			return true
+		}
+		return false
+	}
+	// Up to the line break: blanks and comments.
+	for i < n {
+		if runes[i] == ' ' || runes[i] == '\t' || runes[i] == '\f' {
+			i++
+			continue
+		}
+		if lineComment() {
+			comment = true
+			continue
+		}
+		break
+	}
+	if i >= n || (runes[i] != '\n' && runes[i] != '\r') {
+		return 0, false, false
+	}
+	// After it: any whitespace, and comments that end with a line break.
+	for i < n {
+		if isSpace(runes[i]) {
+			i++
+			continue
+		}
+		if lineComment() {
+			comment = true
+			if i >= n {
+				return 0, false, false
+			}
+			continue
+		}
+		break
+	}
+	if i < n && runes[i] == '\'' {
+		return i, comment, true
+	}
+	return 0, false, false
+}
+
+// digitsEnd returns the index just after the digits starting at runes[i].
+// One underscore may stand between two digits.
+func digitsEnd(runes []rune, i int) int {
+	n := len(runes)
+	for i < n && isDigit(runes[i]) {
+		i++
+		if i+1 < n && runes[i] == '_' && isDigit(runes[i+1]) {
+			i++
+		}
+	}
+	return i
+}
+
+// numberEnd returns the index just after the number starting at runes[i].
+func numberEnd(runes []rune, i int) int {
+	n := len(runes)
+	i = digitsEnd(runes, i)
+	if i < n && runes[i] == '.' && !(i+1 < n && runes[i+1] == '.') {
+		i = digitsEnd(runes, i+1)
+	}
+	if i < n && (runes[i] == 'e' || runes[i] == 'E') {
+		j := i + 1
+		if j < n && (runes[j] == '+' || runes[j] == '-') {
+			j++
+		}
+		if j < n && isDigit(runes[j]) {
+			i = digitsEnd(runes, j)
+		}
+	}
+	return i
+}
+
+// Values of a tkInvalid token that stands for more than one character.
+const (
+	invalidText      = "invalid text"
+	unterminatedText = "unterminated"
+)
+
 // tokenize splits SQL into tokens, correctly handling string literals so that
 // keywords inside strings are not flagged. Comments are stripped.
 func tokenize(sql string) []token {
-	var tokens []token
+	tokens, _ := lex(sql)
+	return tokens
+}
+
+// lex returns the tokens of sql and whether it holds a comment.
+func lex(sql string) (tokens []token, comment bool) {
+	// DuckDB takes the statement as a C string, so it stops at a NUL, and it
+	// refuses text that is not UTF-8.
+	if !utf8.ValidString(sql) || strings.ContainsRune(sql, 0) {
+		tokens = append(tokens, token{kind: tkInvalid, value: invalidText})
+	}
+
 	i := 0
 	runes := []rune(sql)
 	n := len(runes)
 
+	add := func(kind tokenKind, start, end int) {
+		tokens = append(tokens, token{kind: kind, value: string(runes[start:end]), pos: start})
+	}
+	// A string, quoted name or comment without its end takes in whatever
+	// follows. In a fragment that is put into a larger statement, that is
+	// the rest of the statement.
+	unclosed := func(closed bool, at int) {
+		if !closed {
+			tokens = append(tokens, token{kind: tkInvalid, value: unterminatedText, pos: at})
+		}
+	}
+
 	for i < n {
 		ch := runes[i]
 
-		// Skip whitespace
-		if unicode.IsSpace(ch) {
+		if isSpace(ch) {
 			i++
 			continue
 		}
 
-		// Line comment: -- ...
+		// Line comment: -- up to the end of the line
 		if ch == '-' && i+1 < n && runes[i+1] == '-' {
-			for i < n && runes[i] != '\n' {
+			comment = true
+			for i < n && runes[i] != '\n' && runes[i] != '\r' {
 				i++
 			}
 			continue
 		}
 
-		// Block comment: /* ... */
+		// Block comment: /* ... */, which may hold further block comments
 		if ch == '/' && i+1 < n && runes[i+1] == '*' {
-			i += 2
-			for i+1 < n {
-				if runes[i] == '*' && runes[i+1] == '/' {
-					i += 2
-					break
-				}
-				i++
-			}
+			comment = true
+			end, closed := blockCommentEnd(runes, i)
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Single-quoted string literal
 		if ch == '\'' {
-			start := i
-			i++ // skip opening quote
-			for i < n {
-				if runes[i] == '\'' {
-					if i+1 < n && runes[i+1] == '\'' {
-						i += 2 // escaped quote ''
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			tokens = append(tokens, token{kind: tkString, value: string(runes[start:i])})
+			end, closed := quotedEnd(runes, i, false)
+			add(tkString, i, end)
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Double-quoted identifier
 		if ch == '"' {
-			start := i
-			i++ // skip opening quote
-			innerStart := i
-			for i < n {
-				if runes[i] == '"' {
-					// Escaped double quote inside identifier: ""
-					if i+1 < n && runes[i+1] == '"' {
-						i += 2
-						continue
-					}
-					// Unescaped closing quote
-					break
-				}
-				i++
+			end, closed := quotedEnd(runes, i, false)
+			innerEnd := end
+			if closed {
+				innerEnd = end - 1
 			}
-			inner := string(runes[innerStart:i])
-			if i < n && runes[i] == '"' {
-				i++ // closing "
-			}
-			val := string(runes[start:i])
-			tokens = append(tokens, token{kind: tkIdent, value: val, upper: strings.ToUpper(inner)})
+			tokens = append(tokens, token{
+				kind: tkIdent, value: string(runes[i:end]), pos: i,
+				upper: foldIdent(string(runes[i+1 : innerEnd])),
+			})
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Number
-		if unicode.IsDigit(ch) || (ch == '.' && i+1 < n && unicode.IsDigit(runes[i+1])) {
-			start := i
-			for i < n && (unicode.IsDigit(runes[i]) || runes[i] == '.' || runes[i] == 'e' || runes[i] == 'E' || runes[i] == '+' || runes[i] == '-') {
-				// Handle 'e' and 'E' only if preceded by digit
-				if (runes[i] == 'e' || runes[i] == 'E') && i > start && unicode.IsDigit(runes[i-1]) {
-					i++
-					continue
-				}
-				if (runes[i] == '+' || runes[i] == '-') && i > start && (runes[i-1] == 'e' || runes[i-1] == 'E') {
-					i++
-					continue
-				}
-				if unicode.IsDigit(runes[i]) || runes[i] == '.' {
-					i++
-					continue
-				}
-				break
-			}
-			tokens = append(tokens, token{kind: tkNumber, value: string(runes[start:i])})
+		if isDigit(ch) || (ch == '.' && i+1 < n && isDigit(runes[i+1])) {
+			end := numberEnd(runes, i)
+			add(tkNumber, i, end)
+			i = end
 			continue
 		}
 
 		// Dollar-quoted string: $$...$$ or $tag$...$tag$.
-		// $1 stays a parameter (operator + number), not a string.
+		// $1 and $name stay parameters.
 		if ch == '$' {
-			if end, ok := tryDollarString(runes, i); ok {
-				tokens = append(tokens, token{kind: tkString, value: string(runes[i:end])})
+			if end, closed, ok := tryDollarString(runes, i); ok {
+				add(tkString, i, end)
+				unclosed(closed, i)
+				i = end
+				continue
+			}
+			if i+1 < n && (isDigit(runes[i+1]) || isIdentStart(runes[i+1])) {
+				end := i + 1
+				if isDigit(runes[end]) {
+					for end < n && isDigit(runes[end]) {
+						end++
+					}
+				} else {
+					for end < n && isIdentPart(runes[end]) && runes[end] != '$' {
+						end++
+					}
+				}
+				add(tkOp, i, end)
 				i = end
 				continue
 			}
 		}
 
 		// Identifier or keyword
-		if unicode.IsLetter(ch) || ch == '_' {
+		if isIdentStart(ch) {
 			start := i
-			for i < n && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i]) || runes[i] == '_') {
+			for i < n && isIdentPart(runes[i]) {
 				i++
 			}
 			val := string(runes[start:i])
-			tokens = append(tokens, token{kind: tkIdent, value: val, upper: strings.ToUpper(val)})
+			tokens = append(tokens, token{kind: tkIdent, value: val, upper: foldIdent(val), pos: start})
+			// e'...' is an escape string: a backslash keeps the next
+			// character, a quote included, inside it. A part joined to
+			// it on a later line is read the same way.
+			if (val == "e" || val == "E") && i < n && runes[i] == '\'' {
+				end, closed := quotedEnd(runes, i, true)
+				for closed {
+					next, passed, ok := continuedQuote(runes, end)
+					if !ok {
+						break
+					}
+					comment = comment || passed
+					end, closed = quotedEnd(runes, next, true)
+				}
+				add(tkString, i, end)
+				unclosed(closed, i)
+				i = end
+			}
 			continue
 		}
 
 		// Special single characters
 		switch ch {
 		case ';':
-			tokens = append(tokens, token{kind: tkSemi, value: ";"})
+			add(tkSemi, i, i+1)
 			i++
 		case '(':
-			tokens = append(tokens, token{kind: tkLParen, value: "("})
+			add(tkLParen, i, i+1)
 			i++
 		case ')':
-			tokens = append(tokens, token{kind: tkRParen, value: ")"})
+			add(tkRParen, i, i+1)
 			i++
 		case ',':
-			tokens = append(tokens, token{kind: tkComma, value: ","})
+			add(tkComma, i, i+1)
 			i++
 		case '.':
-			tokens = append(tokens, token{kind: tkDot, value: "."})
+			add(tkDot, i, i+1)
 			i++
 		case '*':
-			tokens = append(tokens, token{kind: tkStar, value: "*"})
+			add(tkStar, i, i+1)
 			i++
 		default:
+			if ch < 0x20 || ch >= 0x7f {
+				add(tkInvalid, i, i+1)
+				i++
+				continue
+			}
 			// Operators and other punctuation: consume multi-char ops
 			start := i
 			i++
@@ -192,46 +420,70 @@ func tokenize(sql string) []token {
 					i++
 				}
 			}
-			tokens = append(tokens, token{kind: tkOp, value: string(runes[start:i])})
+			add(tkOp, start, i)
 		}
 	}
 
-	return tokens
+	return tokens, comment
+}
+
+// invalidToken returns the first token that has no place in SQL.
+func invalidToken(tokens []token) (token, bool) {
+	for _, tok := range tokens {
+		if tok.kind == tkInvalid {
+			return tok, true
+		}
+	}
+	return token{}, false
+}
+
+func invalidTokenError(tok token) error {
+	switch tok.value {
+	case invalidText:
+		return fmt.Errorf("the query is not valid UTF-8 or holds a NUL character")
+	case unterminatedText:
+		return fmt.Errorf("a string, quoted name or comment has no end")
+	}
+	return fmt.Errorf("character %U is only allowed inside quotes", []rune(tok.value)[0])
 }
 
 // tryDollarString reports whether runes[i] opens a dollar-quoted string and,
 // when it does, the index just after the closing delimiter. An unclosed quote
-// consumes the rest of the input so its contents are not tokenized as SQL.
-func tryDollarString(runes []rune, i int) (int, bool) {
+// consumes the rest of the input so its contents are not tokenized as SQL,
+// and closed is false.
+func tryDollarString(runes []rune, i int) (end int, closed, ok bool) {
 	n := len(runes)
 	if i >= n || runes[i] != '$' {
-		return i, false
+		return i, false, false
 	}
 	j := i + 1
 	if j < n && runes[j] == '$' {
-		return closeDollarString(runes, j+1, "$$"), true
+		end, closed = closeDollarString(runes, j+1, runes[i:j+1])
+		return end, closed, true
 	}
-	if j >= n || (!unicode.IsLetter(runes[j]) && runes[j] != '_') {
-		return i, false
+	if j >= n || !isIdentStart(runes[j]) {
+		return i, false, false
 	}
 	k := j
-	for k < n && (unicode.IsLetter(runes[k]) || unicode.IsDigit(runes[k]) || runes[k] == '_') {
+	for k < n && isIdentPart(runes[k]) && runes[k] != '$' {
 		k++
 	}
 	if k >= n || runes[k] != '$' {
-		return i, false
+		return i, false, false
 	}
-	tag := string(runes[j:k])
-	return closeDollarString(runes, k+1, "$"+tag+"$"), true
+	end, closed = closeDollarString(runes, k+1, runes[i:k+1])
+	return end, closed, true
 }
 
-func closeDollarString(runes []rune, bodyStart int, closer string) int {
-	rest := string(runes[bodyStart:])
-	idx := strings.Index(rest, closer)
-	if idx < 0 {
-		return len(runes)
+// closeDollarString returns the index just after the first closer at or after
+// bodyStart. Without one it returns the length of runes and false.
+func closeDollarString(runes []rune, bodyStart int, closer []rune) (end int, closed bool) {
+	for i := bodyStart; i+len(closer) <= len(runes); i++ {
+		if slices.Equal(runes[i:i+len(closer)], closer) {
+			return i + len(closer), true
+		}
 	}
-	return bodyStart + idx + len(closer)
+	return len(runes), false
 }
 
 // ---- Blocked keyword sets --------------------------------------------------
@@ -300,7 +552,78 @@ var blockedFunctions = map[string]bool{
 	"QUERY":                       true,
 	"QUERY_TABLE":                 true,
 	"JSON_EXECUTE_SERIALIZED_SQL": true,
+	// Table functions that change the engine instead of reading from it.
+	// `SELECT * FROM f()` runs them like `CALL f()` does.
+	"CHECKPOINT":           true,
+	"FORCE_CHECKPOINT":     true,
+	"ENABLE_LOGGING":       true,
+	"DISABLE_LOGGING":      true,
+	"TRUNCATE_DUCKDB_LOGS": true,
+	"ENABLE_PROFILING":     true,
+	"DISABLE_PROFILING":    true,
+	"ENABLE_PEG_PARSER":    true,
+	"DISABLE_PEG_PARSER":   true,
+	"LOAD_AWS_CREDENTIALS": true,
+	"PG_CLEAR_CACHE":       true,
+	"WHICH_SECRET":         true,
+	"WRITE_LOG":            true,
+	"SLEEP_MS":             true,
+	// Settings and attached databases carry credentials: the node sets the
+	// S3 keys with SET s3_secret_access_key, and the path of a lake with a
+	// PostgreSQL catalog is its DSN, password included.
+	"CURRENT_SETTING":  true,
+	"DUCKDB_SETTINGS":  true,
+	"DUCKDB_DATABASES": true,
 }
+
+// blockedRelations are views over the functions above. A view is read without
+// brackets (`SELECT path FROM duckdb_databases`), so the call check in
+// isBlockedRoutine does not see it. The names are refused wherever they stand.
+var blockedRelations = map[string]bool{
+	"PG_SETTINGS":          true,
+	"DUCKDB_DATABASES":     true,
+	"PRAGMA_DATABASE_LIST": true,
+}
+
+// ducklakeReadOnly are the DuckLake functions that only report something.
+// Every other ducklake_* function is refused: the rest of them rewrite the
+// lake (expire snapshots, delete files, merge files, change options, register
+// data files), and a function added by a later DuckLake release is refused
+// until it is listed here.
+var ducklakeReadOnly = map[string]bool{
+	"DUCKLAKE_CURRENT_SNAPSHOT":        true,
+	"DUCKLAKE_LAST_COMMITTED_SNAPSHOT": true,
+	"DUCKLAKE_LIST_FILES":              true,
+	"DUCKLAKE_OPTIONS":                 true,
+	"DUCKLAKE_SETTINGS":                true,
+	"DUCKLAKE_SNAPSHOTS":               true,
+	"DUCKLAKE_TABLE_CHANGES":           true,
+	"DUCKLAKE_TABLE_DELETIONS":         true,
+	"DUCKLAKE_TABLE_INFO":              true,
+	"DUCKLAKE_TABLE_INSERTIONS":        true,
+}
+
+// ducklakeMethods are the same functions in their catalog form:
+// `homer_lake.expire_snapshots()` runs ducklake_expire_snapshots('homer_lake').
+// The catalog form has no ducklake_ prefix, so the names are listed.
+var ducklakeMethods = map[string]bool{
+	"ADD_DATA_FILES":        true,
+	"CLEANUP_OLD_FILES":     true,
+	"COMMIT":                true,
+	"DELETE_ORPHANED_FILES": true,
+	"EXPIRE_SNAPSHOTS":      true,
+	"FLUSH_INLINED_DATA":    true,
+	"MERGE_ADJACENT_FILES":  true,
+	"REWRITE_DATA_FILES":    true,
+	"SCAN":                  true,
+	"SET_COMMIT_MESSAGE":    true,
+	"SET_OPTION":            true,
+}
+
+// ducklakeMetadataPrefix is the name DuckLake gives the catalog database of an
+// attached lake (__ducklake_metadata_<lake>). With a PostgreSQL catalog it is
+// the whole PostgreSQL database, not only the DuckLake tables.
+const ducklakeMetadataPrefix = "__DUCKLAKE_METADATA_"
 
 // isBlockedRoutine reports a DuckDB routine that can read or write files,
 // open a network or external-database scan, or disclose host secrets.
@@ -308,8 +631,11 @@ var blockedFunctions = map[string]bool{
 // next unlisted scanner does not reopen file access (GHSA-c5mq-r27x-v29v).
 // Call sites still require '(', so a column that only shares the name is allowed.
 func isBlockedRoutine(upper string) bool {
-	if blockedFunctions[upper] {
+	if blockedFunctions[upper] || ducklakeMethods[upper] {
 		return true
+	}
+	if strings.HasPrefix(upper, "DUCKLAKE_") {
+		return !ducklakeReadOnly[upper]
 	}
 	switch {
 	case strings.HasPrefix(upper, "READ_"),
@@ -318,10 +644,22 @@ func isBlockedRoutine(upper string) bool {
 		strings.HasPrefix(upper, "HTTP_"),
 		strings.HasPrefix(upper, "ICEBERG_"),
 		strings.HasPrefix(upper, "DELTA_"),
-		strings.HasPrefix(upper, "ST_READ"):
+		strings.HasPrefix(upper, "ST_READ"),
+		// arrow_scan and arrow_scan_dumb take memory addresses.
+		strings.HasPrefix(upper, "ARROW_SCAN"),
+		// Functions of the database scanners. postgres_execute and
+		// sqlite_query run a SQL string in the attached database, and the
+		// DuckLake catalog is one (GHSA-c5mq-r27x-v29v listed two of them).
+		strings.HasPrefix(upper, "POSTGRES_"),
+		strings.HasPrefix(upper, "MYSQL_"),
+		strings.HasPrefix(upper, "SQLITE_"):
 		return true
 	}
-	return strings.HasSuffix(upper, "_SCAN") || strings.HasSuffix(upper, "_ATTACH")
+	if upper == "CURRENT_QUERY" {
+		return false
+	}
+	return strings.HasSuffix(upper, "_SCAN") || strings.HasSuffix(upper, "_ATTACH") ||
+		strings.HasSuffix(upper, "_EXECUTE") || strings.HasSuffix(upper, "_QUERY")
 }
 
 // allowedStatementStarts are the only statement types allowed in raw SQL.
@@ -348,8 +686,67 @@ func ValidateRawSQL(sql string) error {
 	if first.kind != tkIdent || !allowedStatementStarts[first.upper] {
 		return fmt.Errorf("query must start with SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, or PRAGMA (got %q)", first.value)
 	}
+	if first.upper == "PRAGMA" {
+		if err := requireReadOnlyPragma(tokens); err != nil {
+			return err
+		}
+	}
 
 	return rejectSQLHazards(tokens, nil)
+}
+
+// readOnlyPragmas are the PRAGMA statements raw SQL may run. Each one only
+// reports catalog or build information. database_list is not one of them: its
+// file column is the DSN of a PostgreSQL catalog, password included
+// (SHOW DATABASES and PRAGMA show_databases list the names).
+//
+// Every other PRAGMA is a setting. `PRAGMA memory_limit='64MB'` and
+// `PRAGMA threads=1` change the whole DuckDB instance until the node restarts.
+// `PRAGMA enable_profiling` with `PRAGMA profiling_output='<path>'` makes each
+// later query on that connection write a profile to <path>: without the query
+// sandbox that overwrites any file the node can write, and with it every later
+// query on the connection fails.
+var readOnlyPragmas = map[string]bool{
+	"COLLATIONS":           true,
+	"DATABASE_SIZE":        true,
+	"FUNCTIONS":            true,
+	"METADATA_INFO":        true,
+	"PLATFORM":             true,
+	"SHOW_DATABASES":       true,
+	"SHOW_TABLES":          true,
+	"SHOW_TABLES_EXPANDED": true,
+	"STORAGE_INFO":         true,
+	"TABLE_INFO":           true,
+	"USER_AGENT":           true,
+	"VERSION":              true,
+}
+
+// requireReadOnlyPragma accepts `PRAGMA <name>` and `PRAGMA <name>(<args>)`
+// for the names in readOnlyPragmas, with table names as the only arguments.
+// The assignment form (`PRAGMA <name> = <value>`) is never accepted.
+func requireReadOnlyPragma(tokens []token) error {
+	if len(tokens) < 2 || tokens[1].kind != tkIdent || !readOnlyPragmas[tokens[1].upper] {
+		name := ""
+		if len(tokens) > 1 {
+			name = tokens[1].value
+		}
+		return fmt.Errorf("PRAGMA %q is not allowed (only read-only PRAGMA statements such as show_databases, show_tables and table_info)", name)
+	}
+	rest := tokens[2:]
+	if len(rest) == 0 {
+		return nil
+	}
+	if len(rest) < 2 || rest[0].kind != tkLParen || rest[len(rest)-1].kind != tkRParen {
+		return fmt.Errorf("PRAGMA %s takes no value (only PRAGMA %s or PRAGMA %s(<table>))", tokens[1].value, tokens[1].value, tokens[1].value)
+	}
+	for _, tok := range rest[1 : len(rest)-1] {
+		switch tok.kind {
+		case tkIdent, tkString, tkDot, tkComma:
+		default:
+			return fmt.Errorf("PRAGMA %s arguments must be table names", tokens[1].value)
+		}
+	}
+	return nil
 }
 
 // hepProtoTableName is the only table name allowed on POST /exec (PCAP import).
@@ -468,6 +865,10 @@ func tokensForValidation(sql string) ([]token, error) {
 // rejectSQLHazards applies the GHSA-rm5w-rqr7-2h54 checks shared by read and write SQL.
 // skipDML lists keywords that may appear (the write path allows INSERT itself).
 func rejectSQLHazards(tokens []token, skipDML map[string]bool) error {
+	if tok, ok := invalidToken(tokens); ok {
+		return invalidTokenError(tok)
+	}
+
 	for _, tok := range tokens {
 		if tok.kind == tkSemi {
 			return fmt.Errorf("semicolons are not allowed (prevents multi-statement injection)")
@@ -490,9 +891,15 @@ func rejectSQLHazards(tokens []token, skipDML map[string]bool) error {
 		if tok.kind != tkIdent {
 			continue
 		}
+		if strings.HasPrefix(tok.upper, ducklakeMetadataPrefix) {
+			return fmt.Errorf("the DuckLake catalog database %q is not allowed", tok.value)
+		}
+		if blockedRelations[tok.upper] {
+			return fmt.Errorf("%q is not allowed (engine settings hold credentials)", tok.value)
+		}
 		if isBlockedRoutine(tok.upper) {
 			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
-				return fmt.Errorf("blocked function %q (filesystem/network access is not allowed)", tok.value)
+				return fmt.Errorf("blocked function %q (file, network, external database and maintenance functions are not allowed)", tok.value)
 			}
 		}
 	}
@@ -564,6 +971,10 @@ func rejectFilePathRelations(tokens []token) error {
 				relationList[depth] = true
 				continue
 			}
+			if startsRelationStatement(tokens, i) {
+				expecting[depth] = true
+				continue
+			}
 			if isRelationNoise(upper) {
 				continue
 			}
@@ -593,6 +1004,9 @@ func rejectFilePathRelations(tokens []token) error {
 				tokens[i+2].kind == tkString {
 				return fmt.Errorf("file path table references are not allowed")
 			}
+			if isFilePathName(tokens, i) {
+				return fmt.Errorf("file path table references are not allowed")
+			}
 			if !startsSubquery(upper) {
 				relationList[depth] = true
 			}
@@ -600,6 +1014,78 @@ func rejectFilePathRelations(tokens []token) error {
 		}
 	}
 	return nil
+}
+
+// startsRelationStatement reports a keyword that, like FROM, is followed by a
+// relation: DESCRIBE, SHOW, SUMMARIZE, TABLE, PIVOT and UNPIVOT read
+// `'file.csv'` the way FROM does. Only the statement position counts (the
+// start of the query or of a parenthesis, or after another such keyword), so a
+// column that shares the name is left alone.
+func startsRelationStatement(tokens []token, i int) bool {
+	tok := tokens[i]
+	if isQuotedIdent(tok) {
+		return false
+	}
+	switch tok.upper {
+	case "DESCRIBE", "SHOW", "SUMMARIZE", "TABLE", "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER":
+	default:
+		return false
+	}
+	if i == 0 {
+		return true
+	}
+	prev := tokens[i-1]
+	switch prev.kind {
+	case tkLParen, tkRParen:
+		return true
+	case tkIdent:
+		if isQuotedIdent(prev) {
+			return false
+		}
+		switch prev.upper {
+		case "DESCRIBE", "SHOW", "SUMMARIZE", "EXPLAIN", "ANALYZE",
+			"UNION", "EXCEPT", "INTERSECT", "ALL", "DISTINCT", "NAME":
+			return true
+		}
+	}
+	return false
+}
+
+func isQuotedIdent(tok token) bool {
+	return tok.kind == tkIdent && strings.HasPrefix(tok.value, "\"")
+}
+
+// fileNameExtensions are the endings DuckDB opens as a file when a table of
+// that name does not exist. `FROM secret.csv` is schema "secret", table "csv"
+// to the parser and the file ./secret.csv to the binder.
+var fileNameExtensions = map[string]bool{
+	"CSV": true, "TSV": true, "PARQUET": true, "JSON": true, "JSONL": true,
+	"NDJSON": true, "GEOJSON": true, "GZ": true, "ZST": true, "XLSX": true,
+	"DB": true, "DDB": true, "DUCKDB": true, "SQLITE": true, "SQLITE3": true,
+	"AVRO": true, "ARROW": true, "ARROWS": true, "IPC": true,
+}
+
+// isFilePathName reports a table name at tokens[i] that DuckDB would open as a
+// file. A replacement scan joins the parts of the name with dots, so
+// "/etc/homer/homer".json and secret.csv are paths as much as
+// "/etc/homer/homer.json" is.
+func isFilePathName(tokens []token, i int) bool {
+	parts := []token{tokens[i]}
+	for j := i + 1; j+1 < len(tokens) && tokens[j].kind == tkDot && tokens[j+1].kind == tkIdent; j += 2 {
+		parts = append(parts, tokens[j+1])
+	}
+	if end := i + 2*len(parts) - 1; end < len(tokens) && tokens[end].kind == tkLParen {
+		return false // a function call; isBlockedRoutine decides
+	}
+	for _, part := range parts {
+		if !isQuotedIdent(part) {
+			continue
+		}
+		if strings.ContainsAny(part.upper, "/\\.:*?[]{}~") {
+			return true
+		}
+	}
+	return len(parts) > 1 && fileNameExtensions[parts[len(parts)-1].upper]
 }
 
 func isRelationNoise(upper string) bool {
@@ -723,6 +1209,9 @@ func ValidateExpression(expr string, exprType ExprType) error {
 	if len(tokens) == 0 {
 		return nil
 	}
+	if tok, ok := invalidToken(tokens); ok {
+		return fmt.Errorf("%v (%s expression)", invalidTokenError(tok), exprTypeName(exprType))
+	}
 
 	// 1. No semicolons
 	for _, tok := range tokens {
@@ -753,11 +1242,20 @@ func ValidateExpression(expr string, exprType ExprType) error {
 		if tok.kind != tkIdent {
 			continue
 		}
+		if strings.HasPrefix(tok.upper, ducklakeMetadataPrefix) || blockedRelations[tok.upper] {
+			return fmt.Errorf("%q is not allowed in %s expression", tok.value, exprTypeName(exprType))
+		}
 		if isBlockedRoutine(tok.upper) {
 			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
 				return fmt.Errorf("blocked function %q in %s expression", tok.value, exprTypeName(exprType))
 			}
 		}
+	}
+
+	// DuckDB reads `(FROM t)` as a subquery, so the SELECT check above does
+	// not keep relations out of an expression.
+	if err := rejectFilePathRelations(tokens); err != nil {
+		return fmt.Errorf("%v in %s expression", err, exprTypeName(exprType))
 	}
 
 	// 5. Balanced parentheses
@@ -838,6 +1336,68 @@ func HasLimitToken(sql string) bool {
 	return false
 }
 
+// plainExpressionFunctions are the functions an account without the right to
+// send raw SQL may call in the select, group_by and order_by of a search:
+// aggregates, and the conversions a chart or a grouped list needs. None of
+// them makes a value much larger than its arguments.
+var plainExpressionFunctions = map[string]bool{
+	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
+	"ANY_VALUE": true, "FIRST": true, "LAST": true, "MEDIAN": true,
+	"APPROX_COUNT_DISTINCT": true, "STDDEV": true, "QUANTILE_CONT": true,
+	"ROUND": true, "FLOOR": true, "CEIL": true, "ABS": true,
+	"COALESCE": true, "NULLIF": true, "CAST": true, "TRY_CAST": true,
+	"LOWER": true, "UPPER": true, "TRIM": true, "LENGTH": true,
+	"SUBSTR": true, "SUBSTRING": true, "SPLIT_PART": true,
+	"DATE_TRUNC": true, "TIME_BUCKET": true, "DATE_PART": true, "EXTRACT": true,
+	"EPOCH": true, "EPOCH_MS": true, "EPOCH_NS": true, "TO_TIMESTAMP": true,
+	"STRFTIME": true, "JSON_EXTRACT": true, "JSON_EXTRACT_STRING": true,
+}
+
+// ValidatePlainExpression is ValidateExpression for an account that may not
+// send raw SQL. On top of it, a function call must be one of
+// plainExpressionFunctions, and the expression holds no subquery and no list
+// or struct literal. ValidateExpression accepts any function the block list
+// does not name, and that list cannot name every function that builds a large
+// value (repeat, lpad, range as a list, ...).
+func ValidatePlainExpression(expr string, exprType ExprType) error {
+	if err := ValidateExpression(expr, exprType); err != nil {
+		return err
+	}
+	tokens := tokenize(expr)
+	for i, tok := range tokens {
+		switch tok.kind {
+		case tkIdent:
+			if isQuotedIdent(tok) {
+				// A quoted name is a call too when a bracket follows.
+				if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
+					return fmt.Errorf("function %s is not available in %s expression", tok.value, exprTypeName(exprType))
+				}
+				continue
+			}
+			switch tok.upper {
+			case "SELECT", "FROM", "WITH", "LAMBDA":
+				return fmt.Errorf("%s is not available in %s expression", tok.value, exprTypeName(exprType))
+			}
+			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen && !plainExpressionFunctions[tok.upper] && !plainExpressionKeywords[tok.upper] {
+				return fmt.Errorf("function %q is not available in %s expression (raw SQL is for administrators)", tok.value, exprTypeName(exprType))
+			}
+		case tkOp:
+			if strings.ContainsAny(tok.value, "[]{}") || strings.Contains(tok.value, "->") {
+				return fmt.Errorf("%q is not available in %s expression", tok.value, exprTypeName(exprType))
+			}
+		}
+	}
+	return nil
+}
+
+// plainExpressionKeywords may stand before a bracket without being a call.
+var plainExpressionKeywords = map[string]bool{
+	"AND": true, "OR": true, "NOT": true, "IN": true, "AS": true, "BY": true,
+	"WHEN": true, "THEN": true, "ELSE": true, "CASE": true, "DISTINCT": true,
+	"FILTER": true, "WHERE": true, "OVER": true, "IS": true, "LIKE": true, "ILIKE": true,
+	"BETWEEN": true, "ASC": true, "DESC": true,
+}
+
 // EnsureLimit appends "LIMIT max" when the query is SELECT/WITH and has no
 // real LIMIT clause. Non-limitable statements (SHOW, PRAGMA, …) are unchanged.
 func EnsureLimit(sql string, max int) string {
@@ -861,70 +1421,15 @@ func EnsureLimit(sql string, max int) string {
 // A naive strings.Contains would false-positive on legitimate data like
 // session_ids with "--" in them when interpolated into string values.
 func ContainsUnsafeComment(sql string) bool {
-	runes := []rune(sql)
-	n := len(runes)
-	i := 0
-	for i < n {
-		ch := runes[i]
-
-		// Skip single-quoted string literals (including '' escape)
-		if ch == '\'' {
-			i++
-			for i < n {
-				if runes[i] == '\'' {
-					if i+1 < n && runes[i+1] == '\'' {
-						i += 2 // escaped quote ''
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			continue
-		}
-
-		// Skip dollar-quoted strings so "--" / "/*" inside them are data.
-		if ch == '$' {
-			if end, ok := tryDollarString(runes, i); ok {
-				i = end
-				continue
-			}
-		}
-
-		// Skip double-quoted identifiers (including "" escape)
-		if ch == '"' {
-			i++
-			for i < n {
-				if runes[i] == '"' {
-					if i+1 < n && runes[i+1] == '"' {
-						i += 2 // escaped double quote ""
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			continue
-		}
-
-		// Line comment: --
-		if ch == '-' && i+1 < n && runes[i+1] == '-' {
+	tokens, comment := lex(sql)
+	if comment {
+		return true
+	}
+	// A closing */ standing alone is unsafe too.
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i].kind == tkStar && tokens[i+1].value == "/" && tokens[i+1].pos == tokens[i].pos+1 {
 			return true
 		}
-
-		// Block comment: /*
-		if ch == '/' && i+1 < n && runes[i+1] == '*' {
-			return true
-		}
-
-		// Closing block comment: */ (standing alone is unsafe)
-		if ch == '*' && i+1 < n && runes[i+1] == '/' {
-			return true
-		}
-
-		i++
 	}
 	return false
 }
@@ -969,6 +1474,9 @@ func ContainsForbiddenIdentifier(sql string, forbidden map[string]bool) bool {
 		return false
 	}
 	for _, tok := range tokenize(sql) {
+		if tok.kind == tkInvalid {
+			return true
+		}
 		if tok.kind != tkIdent {
 			continue
 		}

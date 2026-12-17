@@ -233,6 +233,7 @@ func (c *Coordinator) setupEcho() {
 		},
 	}))
 	c.echo.Use(middleware.RequestID())
+	c.echo.Use(requestBodyLimit())
 
 	// Logger middleware
 	// Request logger. Query-string credentials (e.g. ?access_token=) are masked.
@@ -256,6 +257,7 @@ func (c *Coordinator) setupRoutes() {
 	authTokenSvc := services.NewAuthTokenService(c.settingsDB)
 	mapSvc := services.NewMappingService(c.settingsDB)
 	searchHandler := handlers.NewSearchHandler(c.flightService, aliasSvc, &c.config.MCP, shareExportSvc, viewTokenSvc, c.config.TransactionViewMaxOpens, mapSvc, c.config.LakeTopNStrategy, c.config.LakeChunkSec)
+	searchHandler.SetRawSQLAccess(c.config.RawSQL)
 	searchHandler.SetLazyPayloadHydration(c.config.LazyPayload)
 	searchHandler.SetDecoderShark(c.config.DecoderShark)
 	if c.correlation != nil {
@@ -279,10 +281,16 @@ func (c *Coordinator) setupRoutes() {
 		c.config.Auth.DisablePasswordLogin,
 	)
 	authHandler.SetPasswordLoginPositions(c.config.Auth.InternalPosition, c.config.LDAP.Position)
+	authHandler.SetLoginMaxFailures(c.config.Auth.LoginMaxFailures)
+	authHandler.SetRawSQLAccess(c.config.RawSQL)
+	if c.fsqlProxy != nil {
+		c.fsqlProxy.SetAccess(strings.EqualFold(strings.TrimSpace(c.config.RawSQL), "all"), authHandler.APITokenRole)
+	}
 	if c.runtimeState != nil {
 		authHandler.SetRuntimeState(c.runtimeState)
 	}
 	usersHandler := handlers.NewUsersHandler(userService)
+	usersHandler.ShareLoginThrottle(authHandler)
 	userSettingsHandler := handlers.NewUserSettingsHandler(userSettingsService, userMappingService)
 	widgetControl := config.NormalizeWidgetControl(c.config.Widgets.Control)
 	dashboardsHandler := handlers.NewDashboardsHandler(
@@ -305,6 +313,7 @@ func (c *Coordinator) setupRoutes() {
 	modulesHandler := handlers.NewModulesHandler()
 	modulesHandler.SetWidgetControl(widgetControl)
 	statisticsHandler := handlers.NewStatisticsHandler(c.flightService)
+	statisticsHandler.SetRawSQLAccess(c.config.RawSQL)
 	// LineProtoHandler exposes read-only discovery for the dynamic LP
 	// tables created by the line-protocol receiver. The receiver and
 	// the coordinator can run on different processes; the handler uses
@@ -447,7 +456,9 @@ func (c *Coordinator) setupRoutes() {
 		protectedV4.DELETE("/dashboards/:dashboardId", dashboardsHandler.V4DashboardsDelete)
 		protectedV4.GET("/mappings", mappingsHandler.V4MappingsList)
 		protectedV4.POST("/mappings", mappingsHandler.V4MappingsCreate)
-		protectedV4.GET("/mappings/reset", mappingsHandler.V4MappingsReset)
+		// POST so a session cookie cannot ride a cross-site navigation.
+		// GET skipped the CSRF check and wiped mapping_schema (GHSA-gvmg-56c5-x54w).
+		protectedV4.POST("/mappings/reset", mappingsHandler.V4MappingsReset)
 		protectedV4.GET("/mappings/fields", mappingsHandler.V4MappingsFields)
 		protectedV4.GET("/mappings/widget-fields", mappingsHandler.V4MappingsWidgetFields)
 		protectedV4.GET("/mappings/merged", mappingsHandler.V4MappingsMerged)

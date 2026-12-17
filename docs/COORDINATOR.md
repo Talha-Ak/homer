@@ -260,6 +260,31 @@ Authorization **code** flow (server exchanges `code`, loads userinfo, provisions
 | `token` | string | "" | Authentication token for node |
 | `priority` | int | 1 | Query routing priority (lower = higher priority) |
 
+### raw_sql
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `raw_sql` | string | "admin" | Who may send SQL of their own: `admin` or `all`. Any other value means `admin` |
+
+With `admin`, an account that is not an administrator gets `403` from:
+
+- `POST /api/v4/query`;
+- the `sql` field of `POST /api/v1/search` and `POST /api/v3/search/call/data`;
+- `POST /api/v4/statistics/query` (`rawquery`);
+- `POST /api/v4/mcp/query` with `parser=llm` in SQL mode. With `parser=auto` the query is built by the rules and the model is not asked for SQL.
+
+In `select`, `group_by` and `order_by` of `POST /api/v4/transactions/search` such an account may call only aggregates and a short list of conversions (`count`, `sum`, `avg`, `min`, `max`, `date_trunc`, `time_bucket`, `round`, `cast`, `lower`, `json_extract_string` and similar), and may not write a subquery or a list.
+
+In the UI these accounts get no SQL tab in the search and no Smart Input and Data Chart in the widget list. Such a widget on a dashboard they already have shows a note instead of a refused request. Set `"raw_sql": "all"` to keep the behaviour of earlier versions.
+
+Why the default is `admin`: the SQL validator is a list of things to refuse. Each gap found in it was open to every account. One query can also take all memory of a node, and no list of functions closes that (see [SECURITY.md](SECURITY.md)).
+
+The FlightSQL proxy of the coordinator follows the same setting. With `admin`, its shared token (`flightsql_server.auth_token`) and an open proxy run restricted SQL; the API token of an administrator (Settings → Auth tokens, with `api_settings.enable_token_access`) runs full SQL. See [FLIGHTSQL.md](FLIGHTSQL.md#tokens-and-restricted-sql).
+
+`GET /api/v4/me` returns `raw_sql`: whether the account may send SQL. The UI uses it to leave out the SQL tab and the two widgets.
+
+Not covered by this setting: `POST /query` and the Airport catalog of a node. They take `node.flight_server.auth_token`, which is the credential of the coordinator. Do not give it to anything else. Lua scripts can run SQL and could already be written by administrators only. The MCP server (`homer mcp`) calls this API with the token it was given, so its SQL mode needs the token of an administrator.
+
 ### query_timeout_sec
 
 | Parameter | Type | Default | Description |
@@ -278,6 +303,9 @@ Authorization **code** flow (server exchanges `code`, loads userinfo, provisions
 |-----------|------|---------|-------------|
 | `secret` | string | "" | JWT signing secret (min 32 characters recommended). When empty at startup, Homer generates a random secret, persists it as `.homer_jwt_secret` beside `settings_db_path`, and always enforces JWT on protected routes. Set explicitly in config for multi-host deployments. |
 | `expire_hours` | int | 24 | Token expiration time in hours |
+| `oauth_browser_binding` | bool | true | An OAuth login must finish in the browser that started it (cookie `homer_oauth_flow`). Set `false` only when the login starts and the IdP callback arrives under different hostnames. See [AUTH_LDAP_AND_OAUTH.md](./AUTH_LDAP_AND_OAUTH.md#browser-binding) |
+
+The session cookie settings (`cookie_enable`, `cookie_name`, `cookie_same_site`, `cookie_secure`, `cookie_trusted_origins`) are described in [UI_COORDINATOR_AUTH_AND_TOKENS.md](./UI_COORDINATOR_AUTH_AND_TOKENS.md#jwt-session-tokens).
 
 ### auth
 
@@ -320,6 +348,7 @@ Do not use the historical password `sipcapture`; bootstrap and password updates 
 | `fallback_auth_type` | string | "" | If set to **`internal`** or **`ldap`**, password login tries this backend **after** the client-selected `type` fails (wrong password or backend unavailable). Must not be **`oauth`**. Empty disables the second attempt. |
 | `internal_position` | int | 0 | Order of the internal method in **`GET /auth/providers`**, compared with **`coordinator.ldap.position`** (default 1). The login UI lists password methods by ascending position and preselects the first; set this above `ldap.position` to make LDAP the default. |
 | `disable_password_login` | bool | false | If **`true`**, hide internal/LDAP from **`GET /auth/providers`** and return **403** on **`POST /auth/sessions`**. Use with OAuth2 for IdP-only login. Env: **`HOMER_COORDINATOR_AUTH_DISABLE_PASSWORD_LOGIN`**. |
+| `login_max_failures` | int | 0 | Failed password attempts one client may make against one username in **five minutes**; further attempts, with the right password too, get **429** and `Retry-After` until the window ends. A username is limited across all clients at 3 times this number and a client across all usernames at 10 times. The limit across all clients does not hold back a client that logged in to that account in the last 30 days, so failing for a name from other addresses does not lock its owner out. A login that fails because LDAP or the user database did not answer is not counted. `0` uses the default of **10**; a negative value removes the limit. Counted per coordinator process. A client is the address the coordinator sees: behind a reverse proxy on a public address that is the proxy, so put the proxy on a loopback or private address, where `X-Forwarded-For` is honoured. Env: **`HOMER_COORDINATOR_AUTH_LOGIN_MAX_FAILURES`**. |
 
 ### oauth2_provider
 
@@ -573,7 +602,7 @@ See examples in the `examples/` directory:
 
 1. **JWT secret** — Set `coordinator.jwt.secret` (or `HOMER_COORDINATOR_JWT_SECRET`) to a strong random value in production. If omitted, or if it is one of the public placeholders `change-this-to-a-secure-random-string-in-production` or `change-me-in-production`, Homer persists **`.homer_jwt_secret`** beside `settings_db_path` and always enforces JWT on protected routes ([SECURITY.md](./SECURITY.md)).
 2. **Admin password** — Prefer bcrypt via Users API or wizard; explicit `admin_password_hash` (SHA-256 hex) for bootstrap and `--reset-admin-password`. No default cleartext password is injected when hash is omitted.
-3. **Statistics SQL** — `POST /api/v4/statistics/query` validates `rawquery` (same rules as `/api/v4/query`).
+3. **Raw SQL** — `POST /api/v4/query` and `POST /api/v4/statistics/query` (`rawquery`) are for administrators unless `coordinator.raw_sql` is `all` ([raw_sql](#raw_sql)). The SQL is validated in both cases.
 4. **TLS** — Coordinator → node `POST /query` is plaintext HTTP, so keep that hop on a trusted network. `use_tls` only covers the `/stream` WebSocket; use `flightsql_tls` for the FlightSQL proxy's node dial
 5. **Network** — Restrict coordinator access via firewall/reverse proxy
 6. **OAuth2** — Use HTTPS callback URLs in production

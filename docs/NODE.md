@@ -122,7 +122,8 @@ The Node module exposes **DuckDB Airport** on `flight_server` (Arrow Flight with
 | `enable` | bool | false | Listen for Apache Arrow FlightSQL (separate from Airport) |
 | `host` | string | "0.0.0.0" | Listen address |
 | `port` | int | 50055 | gRPC FlightSQL port |
-| `auth_token` | string | "" | If set, require `Authorization: Bearer <token>` |
+| `auth_token` | string | "" | If set, require `Authorization: Bearer <token>`. Empty: the value of `flight_server.auth_token` is used. A value of its own runs restricted SQL; `flight_server.auth_token` is accepted here too and runs full SQL ([FLIGHTSQL.md](FLIGHTSQL.md#tokens-and-restricted-sql)) |
+| `sql` | string | "restricted" | What a client with `auth_token` may send when that token differs from `flight_server.auth_token`: `restricted` or `full` |
 | `catalog_refresh_interval_sec` | int | 30 | Periodic DuckDB reconnect (re-ATTACH volumes on a fresh handle) when not using a shared writer DB; avoids DuckLake ObjectCache growth from in-place `DETACH`/`ATTACH` |
 
 See [FLIGHTSQL.md](FLIGHTSQL.md) for Grafana setup and coordinator proxy (`coordinator.flightsql_server`, default port **32010**).
@@ -132,6 +133,12 @@ See [FLIGHTSQL.md](FLIGHTSQL.md) for Grafana setup and coordinator proxy (`coord
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `duckdb_sandbox` | bool | true | After the lake is attached, turn off DuckDB external access on the node's query DuckDB. Only volume paths, catalog files and the spill directory stay reachable. In all-in-one mode it also moves reads off the writer DuckDB; `search_buffer` rows are copied in per search. Env: `HOMER_NODE_DUCKDB_SANDBOX`. See [SECURITY.md](SECURITY.md#node-duckdb-sandbox). |
+
+### max_result_rows
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `max_result_rows` | int | 1000000 | The largest number of rows one query may return, over `/query` and over FlightSQL. A query with more rows fails with `query result is too large`; add a `LIMIT` or narrow it. DuckDB builds a result in memory before the node can read it, outside `memory_limit`, so this is what keeps one query from taking the memory of the node. 0 selects the default, a negative value removes the limit. `/query` also refuses a result that takes more than 512 MiB on the node. |
 
 ### ducklake
 

@@ -176,9 +176,22 @@ func (h *HEP) ShouldForcePayload() bool {
 
 // Decode parses a HEP packet using this decoder's configuration
 func (d *Decoder) Decode(packet []byte) (*HEP, error) {
-	hep := acquireHEP(d)
-	err := hep.parse(packet)
-	if err != nil {
+	return d.decodeWith(packet, (*HEP).parse)
+}
+
+// decodeWith runs parse on a pooled message. The packet comes from the
+// network and the workers that call Decode have no recover of their own, so a
+// panic in the parser would end the process. It is reported as a decode error
+// instead, and the half-parsed message is kept out of the pool.
+func (d *Decoder) decodeWith(packet []byte, parse func(*HEP, []byte) error) (hep *HEP, err error) {
+	hep = acquireHEP(d)
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Sprintf("panic while decoding a packet of %d bytes: %v", len(packet), r))
+			hep, err = nil, fmt.Errorf("malformed packet: %v", r)
+		}
+	}()
+	if err = parse(hep, packet); err != nil {
 		ReleaseHEP(hep)
 		return nil, err
 	}
@@ -225,6 +238,10 @@ func (h *HEP) parse(packet []byte) error {
 	} else {
 		return fmt.Errorf("packet format not recognized and protobuf is disabled (HEPv3: %v, HEPv2: %v, Protobuf: %v)",
 			hepV3Enable, hepV2Enable, protobufEnable)
+	}
+
+	if h.ProtoType > maxProtoType {
+		return fmt.Errorf("protocol type %d is outside the HEP range 0..%d", h.ProtoType, maxProtoType)
 	}
 
 	h.sanitizeHEPTimestamp(time.Now())
@@ -278,6 +295,12 @@ func (h *HEP) parse(packet []byte) error {
 
 	return nil
 }
+
+// maxProtoType is the largest protocol type a packet may carry. HEPv3 has
+// one byte for it (chunk 0x000b), the protobuf encoding 32 bits. Storage
+// keeps a table, two buffer tables and a batch per protocol type, created on
+// the first packet, so a sender must not be able to name four billion of them.
+const maxProtoType = 255
 
 // ntpUnixOffset is seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const ntpUnixOffset uint32 = 2208988800

@@ -191,7 +191,7 @@ func (h *AuthHandler) JWTMiddlewareV4() echo.MiddlewareFunc {
 				}
 				return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid token")
 			}
-			if src == authSourceCookie && isMutatingHTTPMethod(c.Request().Method) && !h.validateCSRFForCookieAuth(c) {
+			if src == authSourceCookie && cookieAuthNeedsOriginCheck(c.Request()) && !h.validateCSRFForCookieAuth(c) {
 				return writeError(c, http.StatusForbidden, "Forbidden", "CSRF validation failed")
 			}
 			if claims.ID != "" && h.sessionStore != nil {
@@ -202,6 +202,13 @@ func (h *AuthHandler) JWTMiddlewareV4() echo.MiddlewareFunc {
 				if revoked {
 					return writeError(c, http.StatusUnauthorized, "Unauthorized", "Token revoked")
 				}
+			}
+			ended, err := h.sessionAccountEnded(c, claims)
+			if err != nil {
+				return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Account lookup unavailable")
+			}
+			if ended {
+				return writeError(c, http.StatusUnauthorized, "Unauthorized", "Session ended")
 			}
 			c.Set("user", token)
 			c.Set("auth_source", src)

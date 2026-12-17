@@ -13,6 +13,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -29,6 +30,7 @@ import (
 	airport "github.com/hugr-lab/airport-go"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
+	"github.com/sipcapture/homer-core/src/fsqlauth"
 	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"github.com/sipcapture/homer-core/src/stream/hepstream"
@@ -104,6 +106,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	setResultRowLimit(cfg.MaxResultRows)
 
 	// Create DuckLake catalog with volume support
 	catalog := NewDuckLakeCatalog(db, cfg.DuckLake.LakeName, volumes)
@@ -127,7 +130,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	// Add authentication if configured
 	if cfg.FlightServer.AuthToken != "" {
 		airportConfig.Auth = airport.BearerAuth(func(token string) (string, error) {
-			if token == cfg.FlightServer.AuthToken {
+			if fsqlauth.TokenEqual(cfg.FlightServer.AuthToken, token) {
 				return "homer-user", nil
 			}
 			return "", airport.ErrUnauthorized
@@ -135,7 +138,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	}
 
 	// Create gRPC server with airport options
-	opts := airport.ServerOptions(airportConfig)
+	opts := append(fsqlauth.RecoverOptions(), airport.ServerOptions(airportConfig)...)
 	grpcServer := grpc.NewServer(opts...)
 
 	// Register airport Flight service
@@ -323,8 +326,7 @@ func (n *Node) refreshCredentialChainSecrets() {
 				continue
 			}
 			secretName := fmt.Sprintf("azure_secret_%s", vol.Name)
-			db.Exec(fmt.Sprintf("DROP SECRET IF EXISTS %s;", secretName))
-			createSecret := ducklake.BuildAzureSecretSQL(secretName, vol.AzureAccountName, vol.AzureAccountKey, vol.AzureConnectionString, vol.AzureEndpoint)
+			createSecret := replaceSecretSQL(ducklake.BuildAzureSecretSQL(secretName, vol.AzureAccountName, vol.AzureAccountKey, vol.AzureConnectionString, vol.AzureEndpoint))
 			if _, err := db.Exec(createSecret); err != nil {
 				logger.Warn(fmt.Sprintf("Node: failed to refresh Azure secret for volume %s (DuckDB error omitted)", vol.Name))
 			}
@@ -334,13 +336,22 @@ func (n *Node) refreshCredentialChainSecrets() {
 				continue
 			}
 			secretName := fmt.Sprintf("s3_secret_%s", vol.Name)
-			db.Exec(fmt.Sprintf("DROP SECRET IF EXISTS %s;", secretName))
-			createSecret := ducklake.BuildS3SecretSQL(secretName, vol.S3AccessKeyID, vol.S3SecretKey, vol.S3Region, endpoint, vol.S3UseSSL, vol.S3URLStyle)
+			createSecret := replaceSecretSQL(ducklake.BuildS3SecretSQL(secretName, vol.S3AccessKeyID, vol.S3SecretKey, vol.S3Region, endpoint, vol.S3UseSSL, vol.S3URLStyle))
 			if _, err := db.Exec(createSecret); err != nil {
 				logger.Warn(fmt.Sprintf("Node: failed to refresh S3 secret for volume %s (DuckDB error omitted)", vol.Name))
 			}
 		}
 	}
+}
+
+// replaceSecretSQL turns CREATE SECRET into CREATE OR REPLACE SECRET. A refresh
+// used to drop the secret and then create it. The aws extension resolves the
+// credential chain while it creates the secret, so a moment in which the
+// chain gives nothing (the metadata service not answering) left the volume
+// without any secret until the next refresh. Replacing keeps the one that is
+// there when the new one cannot be made.
+func replaceSecretSQL(create string) string {
+	return strings.Replace(create, "CREATE SECRET", "CREATE OR REPLACE SECRET", 1)
 }
 
 // refreshCatalog opens a fresh in-memory DuckDB, re-ATTACHes DuckLake volumes,
@@ -579,12 +590,46 @@ func extractSQLLimit(sql string) int {
 	return n
 }
 
+// maxBufferedResultBytes bounds the result of one query that the node holds
+// in memory. /query answers with one JSON document, so the whole result is
+// buffered first as Go values, which take many times the room DuckDB needs
+// for the same rows. A variable so that tests can lower it.
+//
+// It does not bound what DuckDB holds: the driver has the engine materialize
+// the whole result before the first row can be read here.
+var maxBufferedResultBytes int64 = 512 << 20
+
+// errResultTooLarge is returned for a result over maxBufferedResultBytes.
+var errResultTooLarge = errors.New("query result is too large")
+
+// bufferedRowBytes estimates what one scanned row costs while it is held: the
+// map with its entries, and the text and bytes the values point to.
+func bufferedRowBytes(values []interface{}) int64 {
+	const rowOverhead, cellOverhead = 96, 48
+	size := int64(rowOverhead + cellOverhead*len(values))
+	for _, v := range values {
+		switch x := v.(type) {
+		case string:
+			size += int64(len(x))
+		case []byte:
+			size += int64(len(x))
+		case nil, bool, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, time.Time:
+		default:
+			// Lists, structs and maps: their size is not walked, a
+			// fixed share stands for them.
+			size += 256
+		}
+	}
+	return size
+}
+
 func scanAllSQLRows(rows *sql.Rows) ([]map[string]interface{}, []string, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, nil, err
 	}
 	var out []map[string]interface{}
+	var held int64
 	for rows.Next() {
 		values := make([]interface{}, len(columns))
 		ptrs := make([]interface{}, len(columns))
@@ -599,6 +644,14 @@ func scanAllSQLRows(rows *sql.Rows) ([]map[string]interface{}, []string, error) 
 			row[c] = values[i]
 		}
 		out = append(out, row)
+		if err := resultRowsExceeded(len(out)); err != nil {
+			return nil, nil, err
+		}
+		held += bufferedRowBytes(values)
+		if held > maxBufferedResultBytes {
+			return nil, nil, fmt.Errorf("%w: more than %d MiB after %d rows; add a LIMIT or narrow the query",
+				errResultTooLarge, maxBufferedResultBytes>>20, len(out))
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -735,11 +788,15 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 	if err := ensureReadOnlySingleStatement(query); err != nil {
 		return nil, nil, err
 	}
+	// The row limit goes on after the checks above, which read the query as
+	// the caller wrote it.
+	query = boundedSQL(query)
 	data, cols, err := scanSelectQuery(ctx, db, query)
 	if err == nil || !staleParquetMagic(err) || !dropStaleParquetCache(ctx, db, err) {
-		return data, cols, err
+		return data, cols, ducklake.RedactError(err)
 	}
-	return scanSelectQuery(ctx, db, query)
+	data, cols, err = scanSelectQuery(ctx, db, query)
+	return data, cols, ducklake.RedactError(err)
 }
 
 func scanSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string]interface{}, []string, error) {
@@ -1236,7 +1293,7 @@ func (n *Node) runSharedSelectWithMemoryPolicy(ctx context.Context, db *sql.DB, 
 }
 
 func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB *sql.DB, tieredSQL string, tieredDB *sql.DB, originalSQL string) ([]map[string]interface{}, []string, error) {
-	rows1, err := queryContextRetryingStaleParquet(ctx, sharedDB, sharedSQL)
+	rows1, err := queryUserSQL(ctx, sharedDB, sharedSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("shared query: %w", err)
 	}
@@ -1246,7 +1303,7 @@ func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB
 		return nil, nil, err
 	}
 
-	rows2, err := queryContextRetryingStaleParquet(ctx, tieredDB, tieredSQL)
+	rows2, err := queryUserSQL(ctx, tieredDB, tieredSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tiered query: %w", err)
 	}
@@ -1308,23 +1365,16 @@ func (n *Node) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	db := n.queryDB()
 
+	// /query reads. The validator accepts only statements that return rows,
+	// and the rewrite keeps them such. This path used to pass anything else
+	// to Exec; a statement that gets here now is refused, so a gap in the
+	// validator does not become a write. Writes of the coordinator go to
+	// POST /exec.
 	if !shouldUseSQLQuery(rewrittenSQL) {
-		res, err := db.ExecContext(r.Context(), rewrittenSQL)
-		if err != nil {
-			logger.Error("Node: Exec failed", "sql", req.SQL, "rewritten", rewrittenSQL, "error", err)
-			writeJSON(w, http.StatusOK, QueryResponse{
-				Success: false,
-				Error:   err.Error(),
-			})
-			return
-		}
-		nAff, _ := res.RowsAffected()
-		logger.Info("Node: handleQuery exec OK", "rows_affected", nAff)
-		logger.Debug("Node: handleQuery exec OK", "sql", req.SQL, "rows_affected", nAff)
-		writeJSON(w, http.StatusOK, QueryResponse{
-			Success: true,
-			Data:    []map[string]interface{}{},
-			Count:   0,
+		logger.Error("Node: handleQuery refused a statement that returns no rows", "sql_chars", len(req.SQL))
+		writeJSON(w, http.StatusBadRequest, QueryResponse{
+			Success: false,
+			Error:   "SQL validation failed: /query runs only statements that return rows",
 		})
 		return
 	}
@@ -1489,6 +1539,7 @@ func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 	logger.Info("Node: handleExec", "proto_type", req.ProtoType, "sub_type", req.SubType, "rows", len(req.Rows))
 	res, err := db.ExecContext(r.Context(), query, args...)
 	if err != nil {
+		err = ducklake.RedactError(err)
 		logger.Error("Node: Exec failed", "error", err)
 		writeJSON(w, http.StatusOK, QueryResponse{
 			Success: false,
@@ -2116,6 +2167,7 @@ func (n *Node) vacuumVolumeSQL(db maintenancelock.SQL, lakeName string, expireSe
 	for _, step := range steps {
 		result := map[string]interface{}{"step": step.name}
 		if _, err := db.Exec(step.query); err != nil {
+			err = ducklake.RedactError(err)
 			slog.Warn("ducklake_"+step.name+" failed", "lake", lakeName, "error", err)
 			result["error"] = err.Error()
 		} else {

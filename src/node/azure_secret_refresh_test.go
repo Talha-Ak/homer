@@ -106,6 +106,13 @@ func TestRefreshCredentialChainSecrets_RecreatesS3(t *testing.T) {
 	if _, err := db.Exec("LOAD aws;"); err != nil {
 		t.Skipf("aws extension unavailable: %v", err)
 	}
+	// The aws extension resolves the chain when it creates the secret and
+	// refuses to create one from a chain that gives nothing. Give the chain
+	// its first link, so the test does not depend on the credentials of the
+	// machine it runs on (it failed wherever there were none).
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAHOMERTESTCHAIN")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "chain-secret-for-the-test")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 
 	n := &Node{
 		db: db,
@@ -123,6 +130,14 @@ func TestRefreshCredentialChainSecrets_RecreatesS3(t *testing.T) {
 
 	assertNodeSecret(t, db, "s3_secret_cold", true)
 	assertNodeSecret(t, db, "s3_secret_static", false)
+
+	// A refresh while the chain gives nothing keeps the secret that is there.
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
+	t.Setenv("AWS_CONFIG_FILE", "/nonexistent")
+	n.refreshCredentialChainSecrets()
+	assertNodeSecret(t, db, "s3_secret_cold", true)
 }
 
 // TestRefreshCredentialChainSecrets_NilDBIsNoOp is a defensive smoke: a node
@@ -168,12 +183,13 @@ func TestRefreshCredentialChainSecrets_HoldsRefreshMu(t *testing.T) {
 func TestStopCredentialChainRefresh_WaitsForInFlight(t *testing.T) {
 	n := &Node{}
 	n.stopSecretRefresh = make(chan struct{})
+	stop := n.stopSecretRefresh // as in Start: the field is cleared by stopCredentialChainRefresh
 	n.secretRefreshWg.Add(1)
 	started := make(chan struct{})
 	go func() {
 		defer n.secretRefreshWg.Done()
 		close(started)
-		<-n.stopSecretRefresh
+		<-stop
 		time.Sleep(80 * time.Millisecond)
 	}()
 	<-started

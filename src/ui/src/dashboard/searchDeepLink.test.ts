@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildSearchDeepLinkURL,
   buildSearchPayload,
+  deepLinkSpecToFormFields,
   parseSearchDeepLink,
   resolveDeepLinkTimestamp,
 } from './searchDeepLink'
@@ -68,5 +69,21 @@ describe('resolveDeepLinkTimestamp', () => {
     const ts = resolveDeepLinkTimestamp({}, 1_000_000)
     expect(ts.to).toBe(1_000_000)
     expect(ts.from).toBe(1_000_000 - 60 * 60 * 1000)
+  })
+})
+
+describe('SCB multi-node links', () => {
+  it('preserves two nodes through URL, form defaults, and search payload', () => {
+    const time = { from: 1000, to: 2000 }
+    const url = buildSearchDeepLinkURL(
+      { origin: 'https://example.test', pathname: '/' },
+      { node: 'edge-a,edge-b' },
+      time,
+    )
+    const spec = parseSearchDeepLink(new URL(url).searchParams)
+    expect(spec).not.toBeNull()
+    if (!spec) throw new Error('Expected a search link')
+    expect(deepLinkSpecToFormFields(spec).node).toBe('edge-a,edge-b')
+    expect(buildSearchPayload(spec, resolveDeepLinkTimestamp(spec)).filter.node).toBe('edge-a,edge-b')
   })
 })

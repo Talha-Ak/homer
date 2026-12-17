@@ -157,6 +157,9 @@ type SiprecConfig struct {
 	RequireSiprec bool     `json:"require_siprec" mapstructure:"require_siprec" default:"true"`
 	UserAgent     string   `json:"user_agent" mapstructure:"user_agent" default:"homer-siprec-srs"`
 	NodeID        string   `json:"node_id" mapstructure:"node_id" default:"homer"`
+	// MaxSessions bounds the recording sessions kept between INVITE and BYE.
+	// A new INVITE over the limit is answered with 503.
+	MaxSessions int `json:"max_sessions" mapstructure:"max_sessions" default:"10000"`
 }
 
 // VqrtcpConfig configures the VQ-RTCPXR SIP QoS report receiver.
@@ -356,6 +359,11 @@ type NodeConfig struct {
 	// still cannot read host files, write elsewhere, ATTACH or LOAD.
 	// nil = enabled (default); set false to opt out.
 	DuckDBSandbox *bool `json:"duckdb_sandbox" mapstructure:"duckdb_sandbox"`
+
+	// MaxResultRows is the largest number of rows one query on the node may
+	// return, over /query and over FlightSQL. A query with more rows fails.
+	// 0 uses the built-in default (1000000); a negative value removes the limit.
+	MaxResultRows int `json:"max_result_rows,omitempty" mapstructure:"max_result_rows" default:"0"`
 }
 
 // DuckDBSandboxEnabled reports whether the node query DuckDB is sandboxed.
@@ -397,6 +405,15 @@ type CoordinatorConfig struct {
 	// Defaults to "homer_lake" for backward compatibility.
 	// Populated automatically from Storage/Node config at startup — no need to set manually.
 	LakeName string `json:"lake_name" mapstructure:"lake_name" default:"homer_lake"`
+
+	// RawSQL says who may send SQL of their own: "admin" (default) or "all".
+	// It covers POST /api/v4/query, the sql field of the v1/v3 search, statistics
+	// rawquery, SQL written by the LLM for /api/v4/mcp/query, and function
+	// calls outside a short list in the select, group_by and order_by of a
+	// search. The SQL validator is a list of things to refuse; each gap found
+	// in it was open to every account. With "admin" a gap is open to
+	// administrators, who can change the configuration anyway.
+	RawSQL string `json:"raw_sql" mapstructure:"raw_sql" default:"admin"`
 
 	// QueryTimeoutSec is the HTTP timeout for queries to nodes (default: 30).
 	// Health checks use a separate 5s timeout.
@@ -683,10 +700,17 @@ type FlightServerConfig struct {
 // Grafana (InfluxDB datasource, FlightSQL query language) and other Arrow clients.
 // It is separate from flight_server (DuckDB Airport / PATH descriptors).
 type FlightSQLServerConfig struct {
-	Enable                    bool   `json:"enable" mapstructure:"enable" default:"false"`
-	Host                      string `json:"host" mapstructure:"host" default:"0.0.0.0"`
-	Port                      int    `json:"port" mapstructure:"port" default:"50055"`
-	AuthToken                 string `json:"auth_token" mapstructure:"auth_token" default:""`
+	Enable    bool   `json:"enable" mapstructure:"enable" default:"false"`
+	Host      string `json:"host" mapstructure:"host" default:"0.0.0.0"`
+	Port      int    `json:"port" mapstructure:"port" default:"50055"`
+	AuthToken string `json:"auth_token" mapstructure:"auth_token" default:""`
+	// SQL is what a client with auth_token may send to the FlightSQL server of
+	// a node: "restricted" (default) is SELECT with a fixed list of functions,
+	// "full" is any SQL the validator accepts. It applies when auth_token
+	// differs from node.flight_server.auth_token, the token the coordinator
+	// uses, which always gets full SQL. The coordinator proxy ignores this
+	// key and follows coordinator.raw_sql.
+	SQL                       string `json:"sql" mapstructure:"sql" default:"restricted"`
 	CatalogRefreshIntervalSec int    `json:"catalog_refresh_interval_sec" mapstructure:"catalog_refresh_interval_sec" default:"30"`
 	TLSEnable                 bool   `json:"tls_enable" mapstructure:"tls_enable" default:"false"`
 	TLSCert                   string `json:"tls_cert" mapstructure:"tls_cert" default:""`
@@ -1019,6 +1043,13 @@ type JWTConfig struct {
 	// to the public UI URL when a reverse proxy rewrites Host. X-Forwarded-Host is
 	// never trusted for this check because clients can set it.
 	CookieTrustedOrigins []string `json:"cookie_trusted_origins,omitempty" mapstructure:"cookie_trusted_origins"`
+	// OAuthBrowserBinding ties an OAuth login to the browser that started it
+	// (default true): /auth/oauth2/{provider}/redirect sets a short-lived
+	// HttpOnly cookie, and the callback, the one-time token exchange and the
+	// account-link step require it. Set false only when the redirect and the
+	// IdP redirect_url are served under different hostnames, where the browser
+	// cannot carry one cookie through the login.
+	OAuthBrowserBinding *bool `json:"oauth_browser_binding,omitempty" mapstructure:"oauth_browser_binding"`
 }
 
 const (
@@ -1043,6 +1074,10 @@ type AuthConfig struct {
 	// DisablePasswordLogin hides internal/LDAP password login from discovery and rejects
 	// POST /api/v4/auth/sessions (OAuth-only deployments).
 	DisablePasswordLogin bool `json:"disable_password_login,omitempty" mapstructure:"disable_password_login" default:"false"`
+	// LoginMaxFailures is how many failed password attempts one client may make
+	// against one username in five minutes before further attempts get 429.
+	// 0 uses the built-in default (10); a negative value removes the limit.
+	LoginMaxFailures int `json:"login_max_failures,omitempty" mapstructure:"login_max_failures" default:"0"`
 	// InternalPosition orders the internal password method in GET /api/v4/auth/providers
 	// against coordinator.ldap.position; the login UI lists methods by ascending position
 	// and preselects the first. Set it above ldap.position to make LDAP the default.
@@ -1063,8 +1098,9 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 			FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 			DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
 			InternalPosition     int    `json:"internal_position,omitempty"`
+			LoginMaxFailures     int    `json:"login_max_failures,omitempty"`
 		}
-		o := out{Type: "internal", InternalPosition: a.InternalPosition}
+		o := out{Type: "internal", InternalPosition: a.InternalPosition, LoginMaxFailures: a.LoginMaxFailures}
 		if u := strings.TrimSpace(a.AdminUser); u != "" && u != "admin" {
 			o.AdminUser = a.AdminUser
 		}
@@ -1086,6 +1122,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 		DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
 		InternalPosition     int    `json:"internal_position,omitempty"`
+		LoginMaxFailures     int    `json:"login_max_failures,omitempty"`
 	}
 	return json.Marshal(out{
 		Type:                 strings.TrimSpace(a.Type),
@@ -1094,6 +1131,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		FallbackAuthType:     strings.TrimSpace(a.FallbackAuthType),
 		DisablePasswordLogin: a.DisablePasswordLogin,
 		InternalPosition:     a.InternalPosition,
+		LoginMaxFailures:     a.LoginMaxFailures,
 	})
 }
 
@@ -2054,6 +2092,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if len(cfg.Ingest.Siprec.Transports) == 0 {
 		cfg.Ingest.Siprec.Transports = []string{"udp", "tcp"}
+	}
+	if cfg.Ingest.Siprec.MaxSessions <= 0 {
+		cfg.Ingest.Siprec.MaxSessions = 10000
 	}
 	if cfg.Ingest.Siprec.UserAgent == "" {
 		cfg.Ingest.Siprec.UserAgent = "homer-siprec-srs"

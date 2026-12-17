@@ -78,12 +78,12 @@ API clients and SPAs should **exchange** the query `token` for the JWT and then 
   - **Scripts / API clients:** `Authorization: Bearer <jwt>` (unchanged).
   - **WebSocket:** cookie on the handshake when using the UI; API clients may pass `?access_token=<jwt>` (browsers cannot set `Authorization` on WS upgrade).
 - **Lifetime:** `coordinator.jwt.expire_hours` (default 24) and `coordinator.jwt.secret`. If `secret` is empty in config, Homer generates and persists **`/.homer_jwt_secret`** beside `settings_db_path` at startup ([SECURITY.md](./SECURITY.md)).
-- **Cookie settings** (`coordinator.jwt`): `cookie_enable` (default true), `cookie_name` (default `homer_session`), `cookie_same_site` (`Lax` | `Strict` | `None`), `cookie_secure` (optional; auto from TLS / `X-Forwarded-Proto`), `cookie_trusted_origins` (optional list of public UI origins, see below).
-- **CSRF:** Cookie-authenticated **POST/PUT/PATCH/DELETE** requests validate `Origin` / `Referer` against the request host (defense in depth with `SameSite=Lax`). `X-Forwarded-Host` is **not** trusted for this check: any client can set it, so it would let a cross-origin request pass.
+- **Cookie settings** (`coordinator.jwt`): `cookie_enable` (default true), `cookie_name` (default `homer_session`), `cookie_same_site` (`Lax` | `Strict` | `None`), `cookie_secure` (optional; auto from TLS / `X-Forwarded-Proto`), `cookie_trusted_origins` (optional list of public UI origins, see below), `oauth_browser_binding` (default true; the short-lived `homer_oauth_flow` cookie that ties an OAuth login to the browser that started it, see [AUTH_LDAP_AND_OAUTH.md](./AUTH_LDAP_AND_OAUTH.md#browser-binding)).
+- **CSRF:** Cookie-authenticated **POST/PUT/PATCH/DELETE** requests and **WebSocket handshakes** validate `Origin` / `Referer` against the request host (defense in depth with `SameSite=Lax`). `X-Forwarded-Host` is **not** trusted for this check: any client can set it, so it would let a cross-origin request pass. A handshake that carries `Authorization: Bearer`, `Auth-Token`, or `?access_token=` and no session cookie is not checked.
 
 ### Reverse proxy that rewrites `Host`
 
-If the proxy in front of the coordinator forwards requests with its upstream address as `Host` (for example nginx `proxy_pass` without `proxy_set_header Host $host`, or Go `httputil.ReverseProxy` with `SetURL`), the browser's `Origin: https://homer.example.com` no longer matches the request host and every cookie-authenticated search, save, or delete returns **403 `CSRF validation failed`**.
+If the proxy in front of the coordinator forwards requests with its upstream address as `Host` (for example nginx `proxy_pass` without `proxy_set_header Host $host`, or Go `httputil.ReverseProxy` with `SetURL`), the browser's `Origin: https://homer.example.com` no longer matches the request host and every cookie-authenticated search, save, delete, or WebSocket handshake (live HEP stream, multiplayer games) returns **403 `CSRF validation failed`**.
 
 Fix it in one of two ways:
 
@@ -133,6 +133,8 @@ When a valid row is found, the request is treated as authenticated with a **synt
 3. Call APIs with **`Auth-Token: <secret>`** (or your custom header name) **instead of** `Authorization: Bearer …`, or rely on middleware order: if token access is enabled, that header is tried before Bearer.
 
 Tokens support optional **expiry**, **call limits**, and **active** flag; the server increments usage on successful lookups.
+
+A token acts as the account that created it, with that account's admin flag at the time. It is refused while that account is disabled, and it is switched off (`active` false, still listed) when the account is deleted or loses admin rights. An administrator can switch it back on. A token cannot change the password or the email of its creator: those need `current_password`.
 
 **MCP module use case:** set `mcp.homer_auth_header` (e.g. `Auth-Token`) so `mcp.homer_token` holds one of these static, non-expiring secrets instead of a 24h JWT — avoids needing to redeploy Homer's config daily since Homer has no config hot-reload. See [MCP.md § Security](MCP.md#11-security).
 

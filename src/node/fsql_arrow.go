@@ -15,6 +15,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -41,6 +42,7 @@ const fsqlBatchSize = 1024
 func streamRows(ctx context.Context, rows *sql.Rows, schema *arrow.Schema, ch chan<- flight.StreamChunk) error {
 	mem := memory.NewGoAllocator()
 	numCols := schema.NumFields()
+	total := 0
 	for {
 		builders := make([]array.Builder, numCols)
 		for i, f := range schema.Fields() {
@@ -65,12 +67,19 @@ func streamRows(ctx context.Context, rows *sql.Rows, schema *arrow.Schema, ch ch
 				for _, b := range builders {
 					b.Release()
 				}
-				return status.Errorf(codes.Internal, "scan error: %v", err)
+				return status.Errorf(codes.Internal, "scan error: %v", ducklake.RedactError(err))
 			}
 			for i, val := range scanDest {
 				appendFsqlValue(builders[i], schema.Field(i).Type, val)
 			}
 			n++
+		}
+		total += n
+		if err := resultRowsExceeded(total); err != nil {
+			for _, b := range builders {
+				b.Release()
+			}
+			return status.Error(codes.ResourceExhausted, err.Error())
 		}
 		if n == 0 {
 			for _, b := range builders {
@@ -92,7 +101,7 @@ func streamRows(ctx context.Context, rows *sql.Rows, schema *arrow.Schema, ch ch
 			break
 		}
 	}
-	return rows.Err()
+	return ducklake.RedactError(rows.Err())
 }
 
 func appendFsqlValue(b array.Builder, dt arrow.DataType, val interface{}) {
